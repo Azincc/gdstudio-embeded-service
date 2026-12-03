@@ -22,7 +22,7 @@ var ErrMetadataEmptyResponse = errors.New("gdmusic metadata search returned empt
 
 // Client GDStudio API 客户端
 type Client struct {
-	cfg    *config.GDStudioConfig
+	apiURL string
 	client *resty.Client
 	logger *zap.Logger
 }
@@ -35,7 +35,7 @@ func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger, version string) *
 		SetHeader("User-Agent", "echo-embed/"+strings.TrimPrefix(version, "v"))
 
 	return &Client{
-		cfg:    cfg,
+		apiURL: strings.TrimRight(cfg.BaseURL, "/") + "/api.php",
 		client: client,
 		logger: logger,
 	}
@@ -205,8 +205,6 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 		zap.String("track_id", trackID),
 		zap.Int("bitrate", br))
 
-	baseURL := c.selectBaseURL(source)
-
 	var result map[string]interface{}
 	resp, err := c.client.R().
 		SetContext(ctx).
@@ -217,7 +215,7 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 			"br":     fmt.Sprintf("%d", br),
 		}).
 		SetResult(&result).
-		Get(baseURL + "/api.php")
+		Get(c.apiURL)
 
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
@@ -315,8 +313,6 @@ func (c *Client) resolveCoverWithSizeContext(ctx context.Context, source, picID 
 		zap.String("pic_id", picID),
 		zap.Int("size", size))
 
-	baseURL := c.selectBaseURL(source)
-
 	var result map[string]interface{}
 	resp, err := c.client.R().
 		SetContext(ctx).
@@ -327,7 +323,7 @@ func (c *Client) resolveCoverWithSizeContext(ctx context.Context, source, picID 
 			"size":   strconv.Itoa(size),
 		}).
 		SetResult(&result).
-		Get(baseURL + "/api.php")
+		Get(c.apiURL)
 
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
@@ -363,8 +359,6 @@ func (c *Client) ResolveLyricsContext(ctx context.Context, source, lyricID strin
 		zap.String("source", source),
 		zap.String("lyric_id", lyricID))
 
-	baseURL := c.selectBaseURL(source)
-
 	var result map[string]interface{}
 	resp, err := c.client.R().
 		SetContext(ctx).
@@ -374,7 +368,7 @@ func (c *Client) ResolveLyricsContext(ctx context.Context, source, lyricID strin
 			"id":     lyricID,
 		}).
 		SetResult(&result).
-		Get(baseURL + "/api.php")
+		Get(c.apiURL)
 
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
@@ -457,29 +451,6 @@ func (c *Client) DownloadCoverContext(ctx context.Context, source, coverURL stri
 		return nil, lastErr
 	}
 	return nil, fmt.Errorf("cover download failed")
-}
-
-// selectBaseURL 根据 source 选择合适的 API 入口
-func (c *Client) selectBaseURL(source string) string {
-	source = strings.ToLower(source)
-
-	// 根据 source 选择镜像
-	switch source {
-	case "migu", "kugou", "ximalaya":
-		if cnURL, ok := c.cfg.Mirrors["cn"]; ok {
-			return cnURL
-		}
-	case "joox":
-		if hkURL, ok := c.cfg.Mirrors["hk"]; ok {
-			return hkURL
-		}
-	case "qobuz", "ytmusic":
-		if usURL, ok := c.cfg.Mirrors["us"]; ok {
-			return usURL
-		}
-	}
-
-	return c.cfg.BaseURL
 }
 
 // sanitizeURL 清理 URL
@@ -599,7 +570,6 @@ func buildSearchKeywords(trackID, title, artist string) []string {
 }
 
 func (c *Client) searchTracks(ctx context.Context, source, keyword string, count int) ([]map[string]interface{}, error) {
-	baseURL := c.selectBaseURL(source)
 	if count <= 0 {
 		count = 20
 	}
@@ -615,7 +585,7 @@ func (c *Client) searchTracks(ctx context.Context, source, keyword string, count
 			"pages":  "1",
 		}).
 		SetResult(&result).
-		Get(baseURL + "/api.php")
+		Get(c.apiURL)
 
 	if err != nil {
 		return nil, fmt.Errorf("search request failed: %w", err)

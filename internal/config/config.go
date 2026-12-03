@@ -27,10 +27,9 @@ type ServerConfig struct {
 }
 
 type GDStudioConfig struct {
-	BaseURL    string            `mapstructure:"base_url"`
-	Mirrors    map[string]string `mapstructure:"mirrors"`
-	Timeout    time.Duration     `mapstructure:"timeout"`
-	RetryCount int               `mapstructure:"retry_count"`
+	BaseURL    string        `mapstructure:"base_url"`
+	Timeout    time.Duration `mapstructure:"timeout"`
+	RetryCount int           `mapstructure:"retry_count"`
 }
 
 type NavidromeConfig struct {
