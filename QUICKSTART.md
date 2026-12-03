@@ -46,9 +46,8 @@ curl -X POST http://localhost:8080/v1/jobs \
   -H "X-API-Key: dev-api-key-please-change-in-production" \
   -d '{
     "source": "netease",
-    "trackId": "5084198",
-    "libraryId": "default",
-    "quality": "best"
+    "track_id": "5084198",
+    "library_id": "default"
   }'
 
 # 响应示例：

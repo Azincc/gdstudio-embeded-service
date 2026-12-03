@@ -6,6 +6,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// DownloadQuality is the GDStudio quality tier requested by every download.
+const DownloadQuality = 999
+
 // Job 下载任务模型
 type Job struct {
 	ID             string `gorm:"primaryKey;size:64" json:"id"`

@@ -47,7 +47,6 @@ type CreateJobRequest struct {
 	PicID          string                 `json:"pic_id"`
 	LyricID        string                 `json:"lyric_id"`
 	LibraryID      string                 `json:"library_id" binding:"required"`
-	Quality        string                 `json:"quality"`
 	IdempotencyKey string                 `json:"idempotency_key"`
 	Force          bool                   `json:"force"`
 	PathPolicy     map[string]interface{} `json:"path_policy"`
@@ -73,11 +72,6 @@ func (h *JobHandler) Create(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-
-	// 默认值
-	if req.Quality == "" {
-		req.Quality = "best"
 	}
 
 	// 生成幂等键
@@ -135,7 +129,7 @@ func (h *JobHandler) Create(c *gin.Context) {
 		PicID:          req.PicID,
 		LyricID:        req.LyricID,
 		LibraryID:      req.LibraryID,
-		Quality:        req.Quality,
+		Quality:        strconv.Itoa(model.DownloadQuality),
 		Title:          req.Title,
 		Artist:         req.Artist,
 		Album:          req.Album,

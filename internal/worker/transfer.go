@@ -26,6 +26,8 @@ type resumeCheckpoint struct {
 	Effective string
 	Validator string
 	Total     int64
+	SplitFrom int64 `json:",omitempty"`
+	ChunkSize int64 `json:",omitempty"`
 }
 
 func resourceID(u *url.URL) string {
@@ -83,13 +85,14 @@ func loadCheckpoint(part string) (resumeCheckpoint, int64, error) {
 }
 
 // downloadAudio returns only after a complete representation is published to dest.
-// A failed or interrupted response leaves the last verified prefix in dest.part.
+// A failed or interrupted response leaves verified partial data beside dest.
 func downloadAudio(ctx context.Context, source, dest string, progress transferProgress) (int64, error) {
 	part := dest + ".part"
 	saved, offset, err := loadCheckpoint(part)
 	if err != nil {
 		return 0, err
 	}
+	allowParallel := true
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 		if err != nil {
@@ -156,13 +159,76 @@ func downloadAudio(ctx context.Context, source, dest string, progress transferPr
 			resp.Body.Close()
 			return 0, fmt.Errorf("unsupported audio content encoding %q", encoding)
 		}
-		if offset == 0 {
+		previous := saved
+		// Keep already downloaded ranges only when this response confirms their
+		// exact representation, including when a resumed first segment is empty.
+		sameSplit := saved.ChunkSize > 0 && saved.Total == total && saved.Resource == key &&
+			saved.Effective == effective && saved.matches(resp.Header, true)
+		if offset == 0 && !sameSplit {
 			saved = resumeCheckpoint{Resource: key, Request: requestID, Effective: effective, Validator: representationValidator(resp.Header), Total: total}
 		}
-		// The initial callback also checks ownership before truncating an old partial.
+		if allowParallel && (previous.ChunkSize == 0 || sameSplit || offset == 0) &&
+			canUseParallel(resp, saved, offset, total, expected) {
+			release, enabled := startParallel(ctx, sameSplit)
+			if enabled {
+				if !sameSplit {
+					if err := progress(offset, total, 0); err != nil {
+						resp.Body.Close()
+						release()
+						return 0, err
+					}
+					if err := removeRangeParts(part); err != nil {
+						resp.Body.Close()
+						release()
+						return 0, err
+					}
+					saved.SplitFrom = offset
+					saved.ChunkSize = 1 + (total-offset-1)/parallelSegments
+				}
+				firstBody := resp.Body
+				if resp.ProtoMajor > 1 {
+					// Keep ranged traffic on independent connections. An HTTP/2
+					// stream shares its connection with other requests to the CDN.
+					firstBody.Close()
+					firstBody = nil
+				}
+				size, err := downloadParallel(ctx, parallelRangeClient, req.URL.String(), part, dest, firstBody, saved, offset, progress)
+				resp.Body.Close()
+				release()
+				if !errors.Is(err, errParallelRejected) || ctx.Err() != nil {
+					return size, err
+				}
+				// Reuse the contiguous prefix and let the regular GET handle this
+				// source. Do not retry parallel requests for the same transfer.
+				saved, offset, err = loadCheckpoint(part)
+				if err != nil {
+					return 0, err
+				}
+				allowParallel = false
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				resp.Body.Close()
+				return 0, err
+			}
+		}
+		// Check ownership before changing any files left by a previous transfer.
 		if err := progress(offset, total, 0); err != nil {
 			resp.Body.Close()
 			return 0, err
+		}
+		if previous.ChunkSize > 0 {
+			if err := removeRangeParts(part); err != nil {
+				resp.Body.Close()
+				return 0, err
+			}
+			saved.ChunkSize, saved.SplitFrom = 0, 0
+			if offset > 0 {
+				if err := saveCheckpoint(part, saved); err != nil {
+					resp.Body.Close()
+					return 0, err
+				}
+			}
 		}
 		n, err := writeResponse(part, resp.Body, offset, total, saved, progress)
 		resp.Body.Close()
@@ -205,12 +271,16 @@ func byteRange(header string) (start, end, total int64, ok bool) {
 
 type countedFile struct {
 	file    *os.File
-	written atomic.Int64
+	written *atomic.Int64
+	onWrite func()
 }
 
 func (f *countedFile) Write(p []byte) (int, error) {
 	n, err := f.file.Write(p)
 	f.written.Add(int64(n))
+	if n > 0 && f.onWrite != nil {
+		f.onWrite()
+	}
 	return n, err
 }
 
@@ -224,11 +294,7 @@ func writeResponse(part string, body io.ReadCloser, offset, total int64, saved r
 		return 0, err
 	}
 	if offset == 0 {
-		data, err := json.Marshal(saved)
-		if err == nil {
-			err = os.WriteFile(part+".json", data, 0600)
-		}
-		if err != nil {
+		if err := saveCheckpoint(part, saved); err != nil {
 			file.Close()
 			return 0, err
 		}
@@ -237,7 +303,19 @@ func writeResponse(part string, body io.ReadCloser, offset, total int64, saved r
 		return 0, errors.New("partial audio file changed before resume")
 	}
 
-	dst := &countedFile{file: file}
+	var written atomic.Int64
+	stopReporting := startTransferReporting(&written, offset, total, progress, func() {
+		body.Close() // Interrupt a stalled read when the lease is revoked.
+	})
+	n, copyErr := io.Copy(&countedFile{file: file, written: &written}, body)
+	reportErr := stopReporting()
+	closeErr := file.Close()
+	// Preserve the on-disk position even for a short read or a pause between ticks.
+	finalErr := progress(offset+n, total, 0)
+	return n, errors.Join(reportErr, finalErr, copyErr, closeErr)
+}
+
+func startTransferReporting(written *atomic.Int64, offset, total int64, progress transferProgress, cancel func()) func() error {
 	done := make(chan struct{})
 	reported := make(chan error, 1)
 	go func() {
@@ -251,24 +329,21 @@ func writeResponse(part string, body io.ReadCloser, offset, total int64, saved r
 				reported <- nil
 				return
 			case now := <-ticker.C:
-				written := dst.written.Load()
-				speed := int64(float64(written-previous) / now.Sub(last).Seconds())
-				if err := progress(offset+written, total, speed); err != nil {
-					body.Close() // Interrupt a stalled read when the lease is revoked.
+				transferred := written.Load()
+				speed := int64(float64(transferred-previous) / now.Sub(last).Seconds())
+				if err := progress(offset+transferred, total, speed); err != nil {
+					cancel()
 					reported <- err
 					return
 				}
-				last, previous = now, written
+				last, previous = now, transferred
 			}
 		}
 	}()
-	n, copyErr := io.Copy(dst, body)
-	close(done)
-	reportErr := <-reported
-	closeErr := file.Close()
-	// Preserve the on-disk position even for a short read or a pause between ticks.
-	finalErr := progress(offset+n, total, 0)
-	return n, errors.Join(reportErr, finalErr, copyErr, closeErr)
+	return func() error {
+		close(done)
+		return <-reported
+	}
 }
 
 func finishTransfer(part, dest string, size int64, progress transferProgress) (int64, error) {
@@ -276,6 +351,9 @@ func finishTransfer(part, dest string, size int64, progress transferProgress) (i
 		return 0, err
 	}
 	if err := os.Rename(part, dest); err != nil {
+		return 0, err
+	}
+	if err := removeRangeParts(part); err != nil {
 		return 0, err
 	}
 	if err := os.Remove(part + ".json"); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -301,7 +379,10 @@ func RemoveDownloadParts(workDir, jobID string) error {
 		return errors.New("invalid download job directory")
 	}
 	for _, name := range []string{"audio.mp3.part", "audio.flac.part"} {
-		for _, suffix := range []string{"", ".json"} {
+		if err := removeRangeParts(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+		for _, suffix := range []string{"", ".json", ".json.new"} {
 			if err := os.Remove(filepath.Join(dir, name+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}

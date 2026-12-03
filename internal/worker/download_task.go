@@ -35,7 +35,6 @@ type DownloadPayload struct {
 	PicID      string `json:"pic_id,omitempty"`
 	LyricID    string `json:"lyric_id,omitempty"`
 	LibraryID  string `json:"library_id"`
-	Quality    string `json:"quality"`
 	LeaseOwner string `json:"-"`
 }
 
@@ -259,7 +258,6 @@ func PayloadFromJob(job *model.Job) *DownloadPayload {
 		PicID:      picID,
 		LyricID:    lyricID,
 		LibraryID:  job.LibraryID,
-		Quality:    job.Quality,
 		LeaseOwner: job.LeaseOwner,
 	}
 }
@@ -268,40 +266,9 @@ func PayloadFromJob(job *model.Job) *DownloadPayload {
 func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayload) error {
 	t.logger.Info("resolving metadata", zap.String("job_id", payload.JobID))
 
-	// 解析音频 URL
-	bitrates := t.getBitrateCandidates(payload.Quality)
-	var (
-		urlResult *gdstudio.URLResult
-		lastErr   error
-	)
-	for idx, bitrate := range bitrates {
-		urlResult, lastErr = t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, bitrate)
-		if lastErr == nil {
-			if idx > 0 {
-				t.logger.Warn("resolve url succeeded after bitrate fallback",
-					zap.String("job_id", payload.JobID),
-					zap.String("source", payload.Source),
-					zap.String("track_id", payload.TrackID),
-					zap.Int("selected_bitrate", bitrate))
-			}
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		// 非最后一次失败时才打印回退提示，避免日志噪音。
-		if idx < len(bitrates)-1 {
-			t.logger.Warn("resolve url failed, trying fallback bitrate",
-				zap.String("job_id", payload.JobID),
-				zap.String("source", payload.Source),
-				zap.String("track_id", payload.TrackID),
-				zap.Int("bitrate", bitrate),
-				zap.Error(lastErr))
-		}
-	}
-	if lastErr != nil {
-		return fmt.Errorf("failed to resolve url after trying bitrates %v: %w", bitrates, lastErr)
+	urlResult, err := t.resolveAudio(ctx, payload)
+	if err != nil {
+		return err
 	}
 
 	// 更新任务信息
@@ -321,6 +288,14 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 	}
 
 	return nil
+}
+
+func (t *DownloadTask) resolveAudio(ctx context.Context, payload *DownloadPayload) (*gdstudio.URLResult, error) {
+	result, err := t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, model.DownloadQuality)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve audio at br=%d: %w", model.DownloadQuality, err)
+	}
+	return result, nil
 }
 
 // stageDownload 阶段2：下载文件
@@ -776,20 +751,6 @@ func (t *DownloadTask) buildTargetPath(job *model.Job) string {
 		cleanAlbum,
 		filename,
 	)
-}
-
-// getBitrateCandidates 按优先级返回 GD 音质档位，999 和 740 分别为 24-bit 和 16-bit 无损。
-func (t *DownloadTask) getBitrateCandidates(quality string) []int {
-	switch strings.ToLower(quality) {
-	case "best", "lossless":
-		return []int{999, 740, 320, 192, 128}
-	case "medium":
-		return []int{192, 128}
-	case "low":
-		return []int{128}
-	default:
-		return []int{320, 192, 128} // high 或未知的档位
-	}
 }
 
 // retryWithBackoffContext 通用重试函数，支持指数退避和取消。

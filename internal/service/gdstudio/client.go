@@ -2,8 +2,10 @@ package gdstudio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -205,7 +207,6 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 		zap.String("track_id", trackID),
 		zap.Int("bitrate", br))
 
-	var result map[string]interface{}
 	resp, err := c.client.R().
 		SetContext(ctx).
 		SetQueryParams(map[string]string{
@@ -214,18 +215,47 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 			"id":     trackID,
 			"br":     fmt.Sprintf("%d", br),
 		}).
-		SetResult(&result).
+		AddRetryCondition(func(resp *resty.Response, err error) bool {
+			if err != nil {
+				return true
+			}
+			status := resp.StatusCode()
+			if status == http.StatusOK {
+				_, err := parseAudioURL(resp.Body())
+				return err != nil
+			}
+			return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests ||
+				status >= http.StatusInternalServerError
+		}).
 		Get(c.apiURL)
 
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 
-	if resp.StatusCode() != 200 {
+	if resp.StatusCode() != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode())
 	}
 
+	urlResult, err := parseAudioURL(resp.Body())
+	if err != nil {
+		return nil, err
+	}
+	c.logger.Info("url resolved",
+		zap.Int("requested_quality", br),
+		zap.Int("bitrate", urlResult.Bitrate),
+		zap.String("extension", urlResult.Extension))
+	return urlResult, nil
+}
+
+func parseAudioURL(body []byte) (*URLResult, error) {
+	var result map[string]interface{}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("invalid GDStudio audio response: %w", err)
+	}
 	rawURL, _ := result["url"].(string)
+	rawURL = sanitizeURL(rawURL)
+	br, hasBitrate := result["br"].(float64)
 	if rawURL == "" || rawURL == "err" {
 		if msg, ok := result["msg"].(string); ok && strings.TrimSpace(msg) != "" {
 			return nil, fmt.Errorf("url resolution failed: %s", msg)
@@ -236,26 +266,24 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 		if code, ok := result["code"]; ok {
 			return nil, fmt.Errorf("url resolution failed: code=%v", code)
 		}
-		return nil, fmt.Errorf("url resolution failed: empty or error response")
+		if _, hasURL := result["url"].(string); hasURL && hasBitrate && br == 0 {
+			return nil, errors.New("gdstudio returned no link for this quality")
+		}
+		return nil, errors.New("invalid GDStudio audio response: missing link")
 	}
 
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("invalid GDStudio audio URL")
+	}
 	urlResult := &URLResult{
-		URL: sanitizeURL(rawURL),
-	}
-
-	if brVal, ok := result["br"].(float64); ok {
-		urlResult.Bitrate = int(brVal)
+		URL:       rawURL,
+		Bitrate:   int(br),
+		Extension: extractExtension(rawURL),
 	}
 	if sizeVal, ok := result["size"].(float64); ok {
 		urlResult.Size = int64(sizeVal)
 	}
-
-	urlResult.Extension = extractExtension(urlResult.URL)
-
-	c.logger.Info("url resolved",
-		zap.String("url", urlResult.URL),
-		zap.Int("bitrate", urlResult.Bitrate),
-		zap.String("extension", urlResult.Extension))
 
 	return urlResult, nil
 }
