@@ -824,47 +824,18 @@ func (t *DownloadTask) buildTargetPath(job *model.Job) string {
 	)
 }
 
-// getBitrateFromQuality 从质量获取比特率
-func (t *DownloadTask) getBitrateFromQuality(quality string) int {
+// getBitrateCandidates 按优先级返回 GD 音质档位，999 和 740 分别为 24-bit 和 16-bit 无损。
+func (t *DownloadTask) getBitrateCandidates(quality string) []int {
 	switch strings.ToLower(quality) {
 	case "best", "lossless":
-		return 999
-	case "high":
-		return 320
+		return []int{999, 740, 320, 192, 128}
 	case "medium":
-		return 192
+		return []int{192, 128}
 	case "low":
-		return 128
+		return []int{128}
 	default:
-		return 320
+		return []int{320, 192, 128} // high 或未知的档位
 	}
-}
-
-// getBitrateCandidates 根据期望质量返回回退码率列表（高到低）。
-func (t *DownloadTask) getBitrateCandidates(quality string) []int {
-	primary := t.getBitrateFromQuality(quality)
-	candidates := []int{primary}
-
-	switch primary {
-	case 999:
-		candidates = append(candidates, 320, 192, 128)
-	case 320:
-		candidates = append(candidates, 192, 128)
-	case 192:
-		candidates = append(candidates, 128)
-	}
-
-	seen := make(map[int]struct{}, len(candidates))
-	unique := make([]int, 0, len(candidates))
-	for _, br := range candidates {
-		if _, ok := seen[br]; ok {
-			continue
-		}
-		seen[br] = struct{}{}
-		unique = append(unique, br)
-	}
-
-	return unique
 }
 
 // retryWithBackoffContext 通用重试函数，支持指数退避和取消。

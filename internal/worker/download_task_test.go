@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,6 +10,16 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
 	"go.uber.org/zap"
 )
+
+func TestLosslessBitrateCandidates(t *testing.T) {
+	task := &DownloadTask{}
+	want := []int{999, 740, 320, 192, 128}
+	for _, quality := range []string{"best", "lossless"} {
+		if got := task.getBitrateCandidates(quality); !slices.Equal(got, want) {
+			t.Errorf("getBitrateCandidates(%q) = %v, want %v", quality, got, want)
+		}
+	}
+}
 
 func TestResolveAlbumArtistFallsBackToFirstTrackArtist(t *testing.T) {
 	task := &DownloadTask{logger: zap.NewNop()}
