@@ -88,6 +88,9 @@ func TestPickMetadataMatchesNullSeparatedArtistAgainstNestedArtists(t *testing.T
 
 func TestSearchMetadataContextReturnsRawResultsWithoutArtistFiltering(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if got := req.UserAgent(); got != "echo-embed/0.2.14" {
+			t.Errorf("unexpected User-Agent: %q", got)
+		}
 		if got := req.URL.Query().Get("name"); got != "Slow Down - 雷米克斯, Settle一虾子" {
 			t.Errorf("unexpected search query: %q", got)
 		}
@@ -102,7 +105,7 @@ func TestSearchMetadataContextReturnsRawResultsWithoutArtistFiltering(t *testing
 	client := NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, zap.NewNop())
+	}, zap.NewNop(), "v0.2.14")
 	results, err := client.SearchMetadataContext(
 		context.Background(),
 		"kuwo",
@@ -146,7 +149,7 @@ func TestResolveCoverPreviewContextFallsBackFrom500To300(t *testing.T) {
 	client := NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, zap.NewNop())
+	}, zap.NewNop(), "v0.2.14")
 	coverURL, err := client.ResolveCoverPreviewContext(
 		context.Background(), "netease", "pic-1",
 	)
@@ -173,7 +176,7 @@ func TestEmptySearchListIsRetriedAsTransientFailure(t *testing.T) {
 	client := NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, zap.NewNop())
+	}, zap.NewNop(), "v0.2.14")
 
 	_, err := client.ResolveMetadataContext(
 		context.Background(),

@@ -87,7 +87,7 @@ func TestResolveCandidatesReportsLookupStages(t *testing.T) {
 	gdClient := gdstudio.NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, logger)
+	}, logger, "test")
 
 	resolver := NewResolver(
 		&config.Config{
@@ -234,7 +234,7 @@ func TestResolveCandidatesWithoutDimensionsOnlyReadsCurrentMetadata(t *testing.T
 	gdClient := gdstudio.NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, logger)
+	}, logger, "test")
 	resolver := NewResolver(
 		&config.Config{Storage: config.StorageConfig{MusicDir: musicDir}},
 		gdClient,
@@ -287,7 +287,7 @@ func TestResolveCandidatesRetriesEmptyListsUntilContextExpires(t *testing.T) {
 	gdClient := gdstudio.NewClient(&config.GDStudioConfig{
 		BaseURL: server.URL,
 		Timeout: time.Second,
-	}, logger)
+	}, logger, "test")
 	resolver := NewResolver(
 		&config.Config{Storage: config.StorageConfig{MusicDir: musicDir}},
 		gdClient,

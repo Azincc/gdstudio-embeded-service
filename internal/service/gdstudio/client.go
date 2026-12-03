@@ -30,11 +30,11 @@ type Client struct {
 }
 
 // NewClient 创建客户端
-func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger) *Client {
+func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger, version string) *Client {
 	client := resty.New().
 		SetTimeout(cfg.Timeout).
 		SetRetryCount(cfg.RetryCount).
-		SetHeader("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
+		SetHeader("User-Agent", "echo-embed/"+strings.TrimPrefix(version, "v"))
 
 	return &Client{
 		cfg:    cfg,

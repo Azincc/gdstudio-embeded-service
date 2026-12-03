@@ -69,7 +69,7 @@ func main() {
 	metadataJobRepo := repository.NewMetadataJobRepository(db)
 	metadataCandidatesJobRepo := repository.NewMetadataCandidatesJobRepository(db)
 
-	gdClient := gdstudio.NewClient(&cfg.GDStudio, log)
+	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version)
 	metadataResolver := metadata.NewResolver(cfg, gdClient, log)
 
 	// 初始化 Handler

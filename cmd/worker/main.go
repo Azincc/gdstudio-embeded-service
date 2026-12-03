@@ -61,7 +61,7 @@ func main() {
 
 	jobRepo := repository.NewJobRepository(db)
 	metadataJobRepo := repository.NewMetadataJobRepository(db)
-	gdClient := gdstudio.NewClient(&cfg.GDStudio, log)
+	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version)
 	naviClient := navidrome.NewClient(&cfg.Navidrome, log)
 	taggerService := tagger.NewTagger(log)
 
