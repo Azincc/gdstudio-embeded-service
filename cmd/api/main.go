@@ -63,6 +63,10 @@ func main() {
 	if err := repository.InitDB(db); err != nil {
 		log.Fatal("failed to migrate database", zap.Error(err))
 	}
+	settingsStore, err := config.LoadSettings(db, cfg)
+	if err != nil {
+		log.Fatal("failed to load management settings", zap.Error(err))
+	}
 
 	// 初始化仓库
 	jobRepo := repository.NewJobRepository(db)
@@ -82,7 +86,7 @@ func main() {
 	)
 
 	// 设置路由
-	router := api.SetupRouter(cfg, jobHandler, metadataHandler)
+	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

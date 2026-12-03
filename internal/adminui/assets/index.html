@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>GDStudio Embed · 服务管理</title>
+  <link rel="stylesheet" href="assets/admin.css">
+  <script defer src="assets/admin.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>GDStudio <b>Embed</b></div>
+      <div class="session"><span id="host"></span><button type="button" id="logout" class="text-button" hidden>退出登录</button></div>
+    </div>
+  </header>
+
+  <main id="login-view">
+    <div class="login-panel">
+      <h1>登录管理台</h1>
+      <p class="subtitle">使用此服务的 API Token 管理配置和下载任务。</p>
+      <form id="login-form" method="post">
+        <label for="token">API Token</label>
+        <input id="token" name="token" type="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required placeholder="输入部署时设置的 API_KEY">
+        <p id="login-error" class="message error" role="alert"></p>
+        <button id="login-button" class="primary" type="submit">登录</button>
+      </form>
+      <noscript><p>请启用 JavaScript 以登录管理台。</p></noscript>
+    </div>
+  </main>
+
+  <div id="console" class="workspace" hidden>
+    <aside class="sidebar">
+      <nav class="main-nav" aria-label="服务管理">
+        <button type="button" id="settings-tab" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m5 0h3M4 17h3m5 0h8"/><circle cx="14.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></svg>服务配置
+        </button>
+        <button type="button" id="jobs-tab">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10"/></svg>下载任务
+        </button>
+      </nav>
+    </aside>
+    <main class="content">
+      <section id="settings-view" aria-labelledby="settings-title">
+        <div class="page-heading"><h1 id="settings-title" tabindex="-1">服务配置</h1><p class="subtitle">保存配置后，重启 Embed 服务即可应用更改。</p></div>
+        <p class="notice" id="restart-note" role="status" hidden>有已保存的配置正在等待重启生效。</p>
+        <form id="settings-form">
+          <fieldset class="config-section">
+            <legend>音源</legend>
+            <div class="fields">
+              <div class="field"><label for="gd_base_url">GD Studio API 地址</label><input id="gd_base_url" name="gd_base_url" type="url" required spellcheck="false" placeholder="https://music-api.gdstudio.xyz"></div>
+            </div>
+          </fieldset>
+          <fieldset class="config-section">
+            <legend>Navidrome</legend>
+            <div class="fields">
+              <div class="field"><label for="navidrome_base_url">服务器地址</label><input id="navidrome_base_url" name="navidrome_base_url" type="url" required spellcheck="false" placeholder="http://navidrome:4533"></div>
+              <div class="field"><label for="navidrome_username">用户名</label><input id="navidrome_username" name="navidrome_username" autocomplete="off" spellcheck="false"></div>
+              <div class="field"><label for="navidrome_password">密码</label><input id="navidrome_password" name="navidrome_password" type="password" autocomplete="new-password" aria-describedby="password-hint"><p class="hint" id="password-hint"></p>
+                <label class="check-label" id="clear-password-row" hidden><input type="checkbox" id="clear-password">清除已保存的密码</label>
+              </div>
+            </div>
+          </fieldset>
+          <fieldset class="config-section">
+            <legend>音乐存储</legend>
+            <div class="fields">
+              <div class="field"><label for="music_dir">音乐目录</label><input id="music_dir" name="music_dir" required spellcheck="false" aria-describedby="music-hint"><p class="hint" id="music-hint">使用 Embed 可访问的绝对路径。Docker 部署请填写容器内的挂载路径。</p></div>
+            </div>
+          </fieldset>
+          <fieldset class="config-section">
+            <legend>下载队列</legend>
+            <div class="fields">
+              <div class="field"><label for="max_concurrent">最大并发任务数</label><input class="short-input" id="max_concurrent" name="max_concurrent" type="number" min="1" step="1" aria-describedby="concurrency-hint" required><p class="hint" id="concurrency-hint">可设置 1 到 256 个并发任务。</p></div>
+              <div class="field-pair">
+                <div class="field"><label for="poll_interval">轮询间隔</label><input id="poll_interval" name="poll_interval" required spellcheck="false" aria-describedby="poll-hint"><p class="hint" id="poll-hint">支持时间单位，例如 2s。</p></div>
+                <div class="field"><label for="download_timeout">下载超时</label><input id="download_timeout" name="download_timeout" required spellcheck="false" aria-describedby="timeout-hint"><p class="hint" id="timeout-hint">例如 600s 或 10m。</p></div>
+              </div>
+            </div>
+          </fieldset>
+          <div class="save-bar"><p id="save-message" class="message" role="status" aria-live="polite"></p><button type="submit" id="save" class="primary" disabled>保存配置</button></div>
+        </form>
+      </section>
+      <section id="jobs-view" aria-labelledby="jobs-title" hidden>
+        <div class="page-heading jobs-heading"><div><h1 id="jobs-title" tabindex="-1">下载任务</h1><p class="subtitle">查看最近 50 个任务的状态与进度。</p></div><button id="refresh-jobs" class="secondary" type="button">刷新</button></div>
+        <p class="message jobs-message" id="jobs-message" role="status" aria-live="polite"></p>
+        <ul id="jobs-list"></ul>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

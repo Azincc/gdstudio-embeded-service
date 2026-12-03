@@ -41,6 +41,7 @@ NAVIDROME_BASE_URL=http://your-navidrome:4533
 NAVIDROME_USER=admin
 NAVIDROME_PASSWORD=your_password
 NAVIDROME_MUSIC_DIR=/path/to/music
+WORK_ROOT=/path/to/embed-data
 API_KEY=your-secure-api-key
 EOF
 
@@ -70,6 +71,12 @@ docker-compose logs -f embed-service
 ```
 
 📖 **详细部署文档**: [DOCKER_DEPLOYMENT.md](./DOCKER_DEPLOYMENT.md)
+
+### 浏览器管理台
+
+打开服务根地址（默认 [http://localhost:5434/](http://localhost:5434/)），使用部署时配置的私有 `API_KEY` 登录。页面可查看最近的下载任务，修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
+
+保存后重启 Embed 容器，让 API 和 Worker 加载新配置。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
 
 ### 本地开发
 

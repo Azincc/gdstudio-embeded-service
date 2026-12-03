@@ -43,13 +43,6 @@ func main() {
 	defer logger.Sync()
 
 	log := logger.Get()
-	log.Info("starting embed-service Worker",
-		zap.String("version", Version),
-		zap.String("commit", CommitSHA),
-		zap.String("build_date", BuildDate),
-		zap.Int("concurrency", cfg.Worker.MaxConcurrent),
-		zap.Duration("poll_interval", cfg.Worker.PollInterval))
-
 	db, err := database.Open(cfg)
 	if err != nil {
 		log.Fatal("failed to init database", zap.Error(err))
@@ -58,6 +51,16 @@ func main() {
 	if err := repository.InitDB(db); err != nil {
 		log.Fatal("failed to migrate database", zap.Error(err))
 	}
+	if _, err := config.LoadSettings(db, cfg); err != nil {
+		log.Fatal("failed to load management settings", zap.Error(err))
+	}
+
+	log.Info("starting embed-service Worker",
+		zap.String("version", Version),
+		zap.String("commit", CommitSHA),
+		zap.String("build_date", BuildDate),
+		zap.Int("concurrency", cfg.Worker.MaxConcurrent),
+		zap.Duration("poll_interval", cfg.Worker.PollInterval))
 
 	jobRepo := repository.NewJobRepository(db)
 	metadataJobRepo := repository.NewMetadataJobRepository(db)

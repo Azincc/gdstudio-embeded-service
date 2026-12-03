@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/azin/gdstudio-embed-service/internal/adminui"
 	"github.com/azin/gdstudio-embed-service/internal/api/handlers"
 	"github.com/azin/gdstudio-embed-service/internal/api/middleware"
 	"github.com/azin/gdstudio-embed-service/internal/config"
@@ -12,6 +13,7 @@ func SetupRouter(
 	cfg *config.Config,
 	jobHandler *handlers.JobHandler,
 	metadataHandler *handlers.MetadataHandler,
+	settingsHandler *handlers.SettingsHandler,
 ) *gin.Engine {
 	// 设置 Gin 模式
 	gin.SetMode(cfg.Server.Mode)
@@ -21,6 +23,7 @@ func SetupRouter(
 	// 全局中间件
 	r.Use(middleware.CORS())
 	r.Use(middleware.RequestLogger())
+	adminui.Register(r)
 
 	// 健康检查（无需认证）
 	r.GET("/healthz", jobHandler.Health)
@@ -30,6 +33,10 @@ func SetupRouter(
 	v1 := r.Group("/v1")
 	v1.Use(middleware.Auth(&cfg.Security))
 	{
+		settings := v1.Group("/settings", middleware.ManagementToken)
+		settings.GET("", settingsHandler.Get)
+		settings.PATCH("", settingsHandler.Update)
+
 		// 任务管理
 		v1.POST("/jobs", jobHandler.Create)
 		v1.GET("/jobs", jobHandler.List)
