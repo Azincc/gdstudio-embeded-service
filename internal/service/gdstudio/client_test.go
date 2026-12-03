@@ -3,6 +3,7 @@ package gdstudio
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,57 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"go.uber.org/zap"
 )
+
+func TestPublicAPIRequestsWithDefaultConfig(t *testing.T) {
+	cfg, err := config.Load("../../../configs/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.GDStudio.Mirrors) != 0 {
+		t.Fatalf("default config overrides the public API with mirrors: %v", cfg.GDStudio.Mirrors)
+	}
+
+	const audio = `{"url":"https://audio.test/track.mp3","br":320,"size":9037485}`
+	responses := map[string]string{
+		"br=320&id=3440858645&source=netease&types=url":      audio,
+		"br=320&id=track-1&source=joox&types=url":            audio,
+		"id=pic-1&size=500&source=joox&types=pic":            `{"url":"https://img.test/cover.jpg"}`,
+		"id=lyric-1&source=joox&types=lyric":                 `{"lyric":"[00:01]Verse"}`,
+		"count=1&name=Song&pages=1&source=joox&types=search": `[{"id":"track-1","name":"Song"}]`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		response, found := responses[req.URL.Query().Encode()]
+		if req.Method != http.MethodGet || req.URL.Path != "/api.php" || !found {
+			t.Errorf("unexpected public API request: %s %s", req.Method, req.URL)
+			http.Error(w, "unknown request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, response)
+	}))
+	defer server.Close()
+	cfg.GDStudio.BaseURL = server.URL
+	client := NewClient(&cfg.GDStudio, zap.NewNop(), "main")
+
+	for _, track := range []struct{ source, id string }{
+		{"netease", "3440858645"}, // Patient Zero
+		{"joox", "track-1"},
+	} {
+		result, err := client.ResolveURL(track.source, track.id, 320)
+		if err != nil || result == nil || result.Bitrate != 320 || result.Size != 9037485 {
+			t.Errorf("ResolveURL(%s, %s) = %+v, %v", track.source, track.id, result, err)
+		}
+	}
+	if cover, err := client.ResolveCoverPreviewContext(context.Background(), "joox", "pic-1"); err != nil || cover != "https://img.test/cover.jpg" {
+		t.Errorf("ResolveCoverPreviewContext = %q, %v", cover, err)
+	}
+	if lyrics, err := client.ResolveLyrics("joox", "lyric-1"); err != nil || lyrics == nil || lyrics.Lyric != "[00:01]Verse" {
+		t.Errorf("ResolveLyrics = %+v, %v", lyrics, err)
+	}
+	if songs, err := client.SearchMetadataContext(context.Background(), "joox", "Song", 1); err != nil || len(songs) != 1 || songs[0].TrackID != "track-1" {
+		t.Errorf("SearchMetadataContext = %+v, %v", songs, err)
+	}
+}
 
 func TestPickMetadataPrefersExactTrackID(t *testing.T) {
 	items := []map[string]interface{}{

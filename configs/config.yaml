@@ -4,10 +4,6 @@ server:
 
 gdstudio:
   base_url: https://music-api.gdstudio.xyz
-  mirrors:
-    cn: https://music-api-cn.gdstudio.xyz
-    hk: https://music-api-hk.gdstudio.xyz
-    us: https://music-api-us.gdstudio.xyz
   timeout: 15s
   retry_count: 2
 

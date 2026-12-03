@@ -2,14 +2,12 @@ package gdstudio
 
 import (
 	"context"
-	"crypto/md5"
 	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/go-resty/resty/v2"
@@ -208,7 +206,6 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 		zap.Int("bitrate", br))
 
 	baseURL := c.selectBaseURL(source)
-	sig := c.generateSignature(trackID)
 
 	var result map[string]interface{}
 	resp, err := c.client.R().
@@ -218,7 +215,6 @@ func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, 
 			"source": source,
 			"id":     trackID,
 			"br":     fmt.Sprintf("%d", br),
-			"s":      sig,
 		}).
 		SetResult(&result).
 		Get(baseURL + "/api.php")
@@ -320,7 +316,6 @@ func (c *Client) resolveCoverWithSizeContext(ctx context.Context, source, picID 
 		zap.Int("size", size))
 
 	baseURL := c.selectBaseURL(source)
-	sig := c.generateSignature(picID)
 
 	var result map[string]interface{}
 	resp, err := c.client.R().
@@ -330,7 +325,6 @@ func (c *Client) resolveCoverWithSizeContext(ctx context.Context, source, picID 
 			"source": source,
 			"id":     picID,
 			"size":   strconv.Itoa(size),
-			"s":      sig,
 		}).
 		SetResult(&result).
 		Get(baseURL + "/api.php")
@@ -370,7 +364,6 @@ func (c *Client) ResolveLyricsContext(ctx context.Context, source, lyricID strin
 		zap.String("lyric_id", lyricID))
 
 	baseURL := c.selectBaseURL(source)
-	sig := c.generateSignature(lyricID)
 
 	var result map[string]interface{}
 	resp, err := c.client.R().
@@ -379,7 +372,6 @@ func (c *Client) ResolveLyricsContext(ctx context.Context, source, lyricID strin
 			"types":  "lyric",
 			"source": source,
 			"id":     lyricID,
-			"s":      sig,
 		}).
 		SetResult(&result).
 		Get(baseURL + "/api.php")
@@ -488,24 +480,6 @@ func (c *Client) selectBaseURL(source string) string {
 	}
 
 	return c.cfg.BaseURL
-}
-
-// generateSignature 生成签名
-func (c *Client) generateSignature(id string) string {
-	hostname := "music.gdstudio.xyz"
-	version := "20251104" // 2025.11.4 -> 20251104
-	ts9 := fmt.Sprintf("%d", time.Now().UnixMilli())[:9]
-	src := fmt.Sprintf("%s|%s|%s|%s", hostname, version, ts9, url.QueryEscape(id))
-
-	hash := md5.Sum([]byte(src))
-	full := fmt.Sprintf("%x", hash)
-
-	// 取后 8 位并转大写
-	if len(full) >= 8 {
-		return strings.ToUpper(full[len(full)-8:])
-	}
-
-	return strings.ToUpper(full)
 }
 
 // sanitizeURL 清理 URL
