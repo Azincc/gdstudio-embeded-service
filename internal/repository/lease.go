@@ -11,6 +11,8 @@ const (
 )
 
 var (
-	ErrJobCancelled = errors.New("job cancelled")
-	ErrLeaseLost    = errors.New("job lease lost")
+	ErrJobCancelled     = errors.New("job cancelled")
+	ErrJobPaused        = errors.New("job paused")
+	ErrJobStateConflict = errors.New("invalid job state for action")
+	ErrLeaseLost        = errors.New("job lease lost")
 )

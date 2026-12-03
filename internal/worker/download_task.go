@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/service/navidrome"
 	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 const (
@@ -109,18 +109,16 @@ func (t *DownloadTask) ProcessDownloadPayload(ctx context.Context, payload *Down
 
 		// 执行阶段
 		if err := stage.fn(ctx, payload); err != nil {
+			if t.shouldLeaveForRecovery(ctx, err) {
+				return fmt.Errorf("%s interrupted: %w", stage.name, err)
+			}
 			t.logger.Error("stage failed",
 				zap.String("stage", stage.name),
 				zap.String("job_id", payload.JobID),
 				zap.Error(err))
 
-			if t.shouldLeaveForRecovery(ctx, err) {
-				return fmt.Errorf("%s interrupted: %w", stage.name, err)
-			}
-
 			if markErr := t.repo.MarkFailed(payload.JobID, payload.LeaseOwner, err); markErr != nil &&
-				!errors.Is(markErr, repository.ErrJobCancelled) &&
-				!errors.Is(markErr, repository.ErrLeaseLost) {
+				!t.shouldLeaveForRecovery(ctx, markErr) {
 				t.logger.Error("failed to mark job as failed", zap.Error(markErr))
 			}
 
@@ -135,9 +133,11 @@ func (t *DownloadTask) ProcessDownloadPayload(ctx context.Context, payload *Down
 		return t.handleContextStop(payload, err)
 	}
 	if err := t.repo.QueuePostProcess(payload.JobID, payload.LeaseOwner); err != nil {
+		if t.shouldLeaveForRecovery(ctx, err) {
+			return err
+		}
 		if markErr := t.repo.MarkFailed(payload.JobID, payload.LeaseOwner, err); markErr != nil &&
-			!errors.Is(markErr, repository.ErrJobCancelled) &&
-			!errors.Is(markErr, repository.ErrLeaseLost) {
+			!t.shouldLeaveForRecovery(ctx, markErr) {
 			t.logger.Error("failed to mark job as failed", zap.Error(markErr))
 		}
 		return fmt.Errorf("failed to queue post-processing: %w", err)
@@ -310,7 +310,7 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 		return fmt.Errorf("failed to find job: %w", err)
 	}
 
-	job.TotalBytes = urlResult.Size
+	// GD reports an estimate in KB. The transfer records byte counts from HTTP.
 	job.Bitrate = urlResult.Bitrate
 
 	// 存储 URL 到临时字段（可以扩展 model 或使用 message 字段）
@@ -352,21 +352,36 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 	tempFilePath := filepath.Join(workDir, "audio"+ext)
 
 	// 下载文件
-	if err := t.downloadFile(ctx, downloadURL, tempFilePath, job.ID, payload.LeaseOwner); err != nil {
+	size, err := downloadAudio(ctx, downloadURL, tempFilePath, func(done, total, speed int64) error {
+		percent := 0
+		if total > 0 {
+			percent = min(100, int(float64(done)/float64(total)*100))
+		}
+		return t.repo.UpdateProgress(job.ID, payload.LeaseOwner, percent, done, total, speed)
+	})
+	if err != nil {
+		current, lookupErr := t.repo.FindByID(job.ID)
+		if errors.Is(lookupErr, gorm.ErrRecordNotFound) ||
+			(lookupErr == nil && current.Status == model.JobStatusCancelled) {
+			if cleanErr := RemoveDownloadParts(t.cfg.Storage.WorkDir, job.ID); cleanErr != nil {
+				t.logger.Warn("failed to clean download partial", zap.String("job_id", job.ID), zap.Error(cleanErr))
+			}
+		}
 		return fmt.Errorf("failed to download file: %w", err)
 	}
 
 	// 更新文件路径
 	job.FilePath = tempFilePath
-	fileInfo, _ := os.Stat(tempFilePath)
-	if fileInfo != nil {
-		job.FileSize = fileInfo.Size()
-	}
+	job.FileSize = size
 
 	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
 		return fmt.Errorf("failed to update job: %w", err)
 	}
 
+	// A renewed link may have selected another format; discard its obsolete partial.
+	if err := RemoveDownloadParts(t.cfg.Storage.WorkDir, job.ID); err != nil {
+		t.logger.Warn("failed to clean download partial", zap.String("job_id", job.ID), zap.Error(err))
+	}
 	t.logger.Info("download completed",
 		zap.String("job_id", payload.JobID),
 		zap.Int64("size", job.FileSize))
@@ -686,70 +701,9 @@ func (t *DownloadTask) stageScanning(ctx context.Context, payload *DownloadPaylo
 	return nil
 }
 
-// downloadFile 下载文件并报告进度
-func (t *DownloadTask) downloadFile(ctx context.Context, url, destPath, jobID, leaseOwner string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return err
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	out, err := os.Create(destPath)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	// 下载并报告进度
-	totalBytes := resp.ContentLength
-	var completedBytes int64
-
-	buffer := make([]byte, 32*1024)
-	lastUpdate := time.Now()
-
-	for {
-		n, err := resp.Body.Read(buffer)
-		if n > 0 {
-			if _, writeErr := out.Write(buffer[:n]); writeErr != nil {
-				return writeErr
-			}
-			completedBytes += int64(n)
-
-			// 每秒更新一次进度
-			if time.Since(lastUpdate) > time.Second {
-				progress := 0
-				if totalBytes > 0 {
-					progress = int(float64(completedBytes) / float64(totalBytes) * 100)
-				}
-				if updateErr := t.repo.UpdateProgress(jobID, leaseOwner, progress, completedBytes, totalBytes); updateErr != nil {
-					return updateErr
-				}
-				lastUpdate = time.Now()
-			}
-		}
-
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 func (t *DownloadTask) shouldLeaveForRecovery(ctx context.Context, err error) bool {
 	return errors.Is(err, repository.ErrJobCancelled) ||
+		errors.Is(err, repository.ErrJobPaused) ||
 		errors.Is(err, repository.ErrLeaseLost) ||
 		errors.Is(ctx.Err(), context.Canceled)
 }

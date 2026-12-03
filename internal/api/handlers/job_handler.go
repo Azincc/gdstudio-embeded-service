@@ -1,16 +1,20 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"github.com/azin/gdstudio-embed-service/internal/repository"
+	"github.com/azin/gdstudio-embed-service/internal/worker"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // JobHandler 任务处理器
@@ -104,6 +108,7 @@ func (h *JobHandler) Create(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to remove old job"})
 				return
 			}
+			h.removeDownloadParts(existing.ID)
 			// 继续创建新任务
 		} else {
 			h.logger.Info("job already exists", zap.String("job_id", existing.ID))
@@ -175,58 +180,63 @@ func (h *JobHandler) Get(c *gin.Context) {
 
 // List 列出任务
 func (h *JobHandler) List(c *gin.Context) {
-	status := c.Query("status")
-	limit := 50
-
-	var jobs []*model.Job
-	var err error
-
-	if status != "" {
-		jobs, err = h.repo.ListByStatus(status, limit)
-	} else {
-		jobs, err = h.repo.ListRecent(limit)
+	limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	offset, offsetErr := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	if limitErr != nil || offsetErr != nil || limit < 1 || limit > 100 || offset < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "limit must be 1–100 and offset must be non-negative"})
+		return
 	}
-
+	includeCounts, err := strconv.ParseBool(c.DefaultQuery("include_counts", "false"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "include_counts must be a boolean"})
+		return
+	}
+	page, err := h.repo.FindPage(c.Query("status"), limit, offset, includeCounts)
 	if err != nil {
 		h.logger.Error("failed to list jobs", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list jobs"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"jobs":  jobs,
-		"count": len(jobs),
-	})
+	response := gin.H{
+		"jobs":     page.Jobs,
+		"count":    len(page.Jobs),
+		"total":    page.Total,
+		"has_more": page.Total-int64(offset) > int64(len(page.Jobs)),
+	}
+	if includeCounts {
+		response["status_counts"] = page.StatusCounts
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, response)
 }
 
-// Retry 重试任务
+func (h *JobHandler) Pause(c *gin.Context) {
+	h.changeState(c, h.repo.Pause, model.JobStatusPaused, "job paused")
+}
+
+func (h *JobHandler) Resume(c *gin.Context) {
+	h.changeState(c, h.repo.Resume, model.JobStatusQueued, "job queued to resume")
+}
+
 func (h *JobHandler) Retry(c *gin.Context) {
-	jobID := c.Param("id")
+	h.changeState(c, h.repo.ResetForRetry, model.JobStatusQueued, "job queued for retry")
+}
 
-	job, err := h.repo.FindByID(jobID)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "job not found"})
-		return
+func (h *JobHandler) changeState(c *gin.Context, update func(string) error, status, message string) {
+	id := c.Param("id")
+	err := update(id)
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, gin.H{"job_id": id, "status": status, "message": message})
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+	case errors.Is(err, repository.ErrJobStateConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": "任务状态已更改，请刷新后重试"})
+	default:
+		h.logger.Error("failed to update job state", zap.String("job_id", id), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新任务状态失败"})
 	}
-
-	// 只能重试失败的任务
-	if job.Status != model.JobStatusFailed {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only failed jobs can be retried"})
-		return
-	}
-
-	if err := h.repo.ResetForRetry(job.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update job"})
-		return
-	}
-
-	h.repo.IncrementRetry(job.ID)
-
-	c.JSON(http.StatusOK, gin.H{
-		"job_id":  job.ID,
-		"status":  model.JobStatusQueued,
-		"message": "job queued for retry",
-	})
 }
 
 // Cancel 取消任务
@@ -249,6 +259,7 @@ func (h *JobHandler) Cancel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	h.removeDownloadParts(job.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"job_id":  job.ID,
@@ -272,6 +283,7 @@ func (h *JobHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete job"})
 		return
 	}
+	h.removeDownloadParts(jobID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "job deleted successfully",
@@ -300,6 +312,7 @@ func (h *JobHandler) BatchDelete(c *gin.Context) {
 			h.logger.Warn("batch delete: failed to delete job", zap.String("job_id", id), zap.Error(err))
 			failed++
 		} else {
+			h.removeDownloadParts(id)
 			deleted++
 		}
 	}
@@ -309,6 +322,12 @@ func (h *JobHandler) BatchDelete(c *gin.Context) {
 		"failed":  failed,
 		"message": fmt.Sprintf("deleted %d jobs, %d failed", deleted, failed),
 	})
+}
+
+func (h *JobHandler) removeDownloadParts(id string) {
+	if err := worker.RemoveDownloadParts(h.cfg.Storage.WorkDir, id); err != nil {
+		h.logger.Warn("could not remove temporary download data", zap.String("job_id", id), zap.Error(err))
+	}
 }
 
 // Health 健康检查

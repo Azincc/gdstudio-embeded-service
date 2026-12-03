@@ -74,7 +74,11 @@ docker-compose logs -f embed-service
 
 ### 浏览器管理台
 
-打开服务根地址（默认 [http://localhost:5434/](http://localhost:5434/)），使用部署时配置的私有 `API_KEY` 登录。页面可查看最近的下载任务，修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
+打开服务根地址（默认 [http://localhost:5434/](http://localhost:5434/)），使用部署时配置的私有 `API_KEY` 登录。「下载任务」支持新建任务、暂停、继续和失败重试。下载期间会显示实时速度、已下载量，以及音源提供文件长度时的完成百分比、总大小和剩余大小。暂停会保留临时文件；继续时会重新取链接，音源支持字节范围请求且文件版本可校验时从断点续传，否则从头下载。标签写入、移动文件和曲库扫描会在下载完成后单独显示。
+
+下载任务保存在 SQLite 中，超过 50 条的历史记录也可按页查看。管理台每页显示 20 条，同一浏览器会记住上次打开的页面、任务状态筛选和页码。切换筛选会从第一页开始，删除记录导致原页消失时会回到最后一个有效页。
+
+「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
 
 保存后重启 Embed 容器，让 API 和 Worker 加载新配置。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
 
@@ -151,8 +155,8 @@ X-API-Key: your-api-key
 
 {
   "source": "netease",
-  "trackId": "5084198",
-  "libraryId": "default",
+  "track_id": "5084198",
+  "library_id": "default",
   "quality": "best"
 }
 ```
@@ -163,6 +167,12 @@ X-API-Key: your-api-key
 GET /v1/jobs/{job_id}
 X-API-Key: your-api-key
 ```
+
+列表接口 `GET /v1/jobs` 支持 `status`、`limit`（单页默认 50，最多 100）和 `offset`。响应的 `total` 是符合筛选条件的任务总数，`has_more` 表示还有下一页。传入 `include_counts=true` 可同时获取 `status_counts`，其中包含所有任务按状态统计的数量，缺少的状态按零计。
+
+任务字段 `completed_bytes`、`total_bytes` 和 `speed_bytes_per_second` 分别表示已传字节数、总字节数和每秒传输字节数。`total_bytes` 大于零时可计算剩余量。
+
+使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。
 
 ### 健康检查
 
@@ -233,7 +243,7 @@ LOG_LEVEL=info
 ### M2（增强）
 - [ ] FLAC 支持与 .lrc 歌词
 - [ ] 幂等性实现
-- [ ] 重试/取消 API
+- [x] 暂停、继续、重试和取消下载任务
 - [ ] Prometheus 指标
 
 ### M3（生产化）

@@ -2,12 +2,17 @@
 
 const $ = (id) => document.getElementById(id);
 const tokenKey = "gdstudio-embed-token:" + new URL(".", document.baseURI).pathname;
+const navigationKey = "gdstudio-embed-navigation:" + new URL(".", document.baseURI).pathname;
 const settingNames = ["gd_base_url", "navidrome_base_url", "navidrome_username", "music_dir", "max_concurrent", "poll_interval", "download_timeout"];
 let token = "";
 let settings = null;
 let sessionId = 0;
 let saving = false;
-let loadingJobs = false;
+const pageSize = 20;
+let jobPage = 0;
+let jobPoll;
+let jobFetch;
+let editingQueue = false;
 
 function remember(value) {
   try {
@@ -16,18 +21,34 @@ function remember(value) {
   } catch { /* The current page can still use the in-memory token. */ }
 }
 
-async function request(path, key, patch) {
+function restoreNavigation() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(navigationKey)); } catch { /* Use defaults. */ }
+  const validFilter = saved?.status === "" || Object.hasOwn(statuses, saved?.status);
+  $("job-filter").value = validFilter ? saved.status : "";
+  jobPage = validFilter && Number.isSafeInteger(saved.page) && saved.page >= 0 &&
+    Number.isSafeInteger(saved.page * pageSize) ? saved.page : 0;
+  return saved?.view === "jobs" ? "jobs" : "settings";
+}
+
+function rememberNavigation() {
+  const state = { view: $("jobs-view").hidden ? "settings" : "jobs", status: $("job-filter").value, page: jobPage };
+  try { localStorage.setItem(navigationKey, JSON.stringify(state)); } catch { /* Keep browsing in memory. */ }
+}
+
+async function request(path, key, {method = "GET", body, signal} = {}) {
   const options = {
-    method: patch ? "PATCH" : "GET",
+    method,
+    signal,
     mode: "same-origin",
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
     headers: { "Accept": "application/json", "X-API-Key": key },
   };
-  if (patch) {
+  if (body) {
     options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(patch);
+    options.body = JSON.stringify(body);
   }
   let response;
   try {
@@ -109,11 +130,21 @@ function logout(message = "") {
   token = "";
   settings = null;
   saving = false;
-  loadingJobs = false;
+  stopJobUpdates();
+  editingQueue = false;
+  jobPage = 0;
   remember("");
   $("settings-form").reset();
   $("settings-form").querySelectorAll("fieldset").forEach((fieldset) => { fieldset.disabled = false; });
   $("jobs-list").replaceChildren();
+  $("job-filter").value = "";
+  $("new-job-form").reset();
+  $("new-job-form").querySelectorAll("input, button").forEach(control => { control.disabled = false; });
+  $("refresh-jobs").disabled = false;
+  setNewJobOpen(false);
+  $("jobs-pages").hidden = true;
+  showMessage("jobs-message", "");
+  showMessage("jobs-feedback", "");
   $("console").hidden = true;
   $("logout").hidden = true;
   $("login-view").hidden = false;
@@ -144,7 +175,7 @@ async function login(key) {
     $("login-view").hidden = true;
     $("logout").hidden = false;
     $("console").hidden = false;
-    selectView("settings");
+    selectView(restoreNavigation());
   } catch (error) {
     if (current !== sessionId) return;
     if (error.status === 401 || error.status === 403) remember("");
@@ -165,50 +196,161 @@ function selectView(name) {
   }
   $(name + "-title").focus({preventScroll: true});
   window.scrollTo(0, 0);
+  rememberNavigation();
+  stopJobUpdates();
   if (name === "jobs") loadJobs();
 }
 
 const statuses = {
-  queued: "排队中", resolving: "正在解析", downloading: "下载中", tagging: "写入标签",
+  queued: "排队中", resolving: "正在解析", downloading: "下载中", paused: "已暂停", tagging: "写入标签",
   moving: "移入音乐库", scanning: "扫描中", done: "已完成", failed: "失败", cancelled: "已取消",
 };
 
-function jobRow(job) {
-  const row = document.createElement("li");
-  const info = document.createElement("div");
-  const title = document.createElement("strong");
-  const detail = document.createElement("small");
-  const state = document.createElement("span");
-  row.className = "job";
-  title.textContent = job.title || job.track_id || job.id;
+const jobActions = { queued: "pause", resolving: "pause", downloading: "pause", paused: "resume", failed: "retry" };
+const actionLabels = { pause: "暂停", resume: "继续", retry: "重试" };
+
+function sizeLabel(bytes) {
+  if (bytes < 1024) return Math.round(bytes) + " B";
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes / 1024;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+  return Number(value.toFixed(1)) + " " + units[index];
+}
+
+function updateJobRow(row, job) {
+  const field = (selector) => row.querySelector(selector);
+  const title = job.title || job.track_id || job.id;
+  field(".job-title").textContent = title;
   const bitrate = job.bitrate > 0 ? job.bitrate + " kbps" : "";
-  detail.textContent = [job.artist, job.source, bitrate].filter(Boolean).join(" · ");
-  state.className = job.status === "failed" ? "job-status failed" : "job-status";
-  const progress = job.status === "downloading" && Number.isFinite(job.progress) ? " " + job.progress + "%" : "";
-  state.textContent = (Object.hasOwn(statuses, job.status) ? statuses[job.status] : job.status || "未知") + progress;
-  info.append(title, detail);
-  row.append(info, state);
-  return row;
+  field(".job-detail").textContent = [job.artist, job.source, bitrate].filter(Boolean).join(" · ");
+  const status = field(".job-status");
+  status.className = "job-status";
+  if (Object.hasOwn(statuses, job.status)) status.classList.add(job.status === "downloading" ? "active" : job.status);
+  status.textContent = Object.hasOwn(statuses, job.status) ? statuses[job.status] : "未知状态";
+
+  const transferred = ["tagging", "moving", "scanning", "done"].includes(job.status);
+  let total = Math.max(0, job.total_bytes || 0);
+  // Older workers finished some jobs before recording their final byte counts.
+  if (transferred && job.file_size > 0 && (total === 0 || job.completed_bytes !== total)) {
+    total = job.file_size;
+  }
+  const completed = transferred && total > 0 ? total : Math.max(0, job.completed_bytes || 0);
+  const percent = transferred ? 100 : total > 0 ? Math.min(100, Math.floor(completed / total * 100)) : null;
+  const bar = field("progress");
+  if (percent === null) bar.removeAttribute("value");
+  else bar.value = percent;
+  field(".job-percent").textContent = percent === null ? "—" : percent + "%";
+  field(".job-completed").textContent = sizeLabel(completed);
+  field(".job-total").textContent = total > 0 ? sizeLabel(total) : "未知";
+  field(".job-remaining").textContent = transferred ? "0 B" : total > 0 ? sizeLabel(Math.max(0, total - completed)) : "未知";
+  field(".job-speed").textContent = job.status === "downloading" ? sizeLabel(Math.max(0, job.speed_bytes_per_second || 0)) + "/s" : "—";
+  const error = field(".job-error");
+  error.textContent = job.status === "failed" ? job.error || "" : "";
+  error.hidden = !error.textContent;
+  const button = field(".job-action");
+  const action = Object.hasOwn(jobActions, job.status) && jobActions[job.status];
+  button.hidden = !action;
+  if (action) {
+    button.dataset.action = action;
+    button.textContent = actionLabels[action];
+    button.setAttribute("aria-label", actionLabels[action] + " " + title);
+    button.disabled = editingQueue;
+  }
+}
+
+function renderJobs(jobs) {
+  const list = $("jobs-list");
+  const oldRows = new Map(Array.from(list.children, row => [row.dataset.id, row]));
+  jobs.forEach((job, index) => {
+    let row = oldRows.get(job.id);
+    if (row) oldRows.delete(job.id);
+    else {
+      row = $("job-template").content.firstElementChild.cloneNode(true);
+      row.dataset.id = job.id;
+    }
+    updateJobRow(row, job);
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  for (const row of oldRows.values()) row.remove();
+}
+
+function stopJobUpdates() {
+  clearTimeout(jobPoll);
+  jobFetch?.abort();
+  jobFetch = null;
+}
+
+function jobsVisible() {
+  return token && !$("jobs-view").hidden && !document.hidden;
+}
+
+function openJobsPage(page) {
+  jobPage = page;
+  rememberNavigation();
+  return loadJobs();
 }
 
 async function loadJobs() {
-  if (loadingJobs) return;
-  const current = sessionId;
-  loadingJobs = true;
+  stopJobUpdates();
+  if (!jobsVisible() || editingQueue) return;
+  const controller = new AbortController();
+  jobFetch = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
   $("refresh-jobs").disabled = true;
-  showMessage("jobs-message", "正在读取任务…");
   try {
-    const data = await request("v1/jobs", token);
-    if (current !== sessionId) return;
+    const query = new URLSearchParams({limit: pageSize, offset: pageSize * jobPage});
+    if ($("job-filter").value) query.set("status", $("job-filter").value);
+    const data = await request("v1/jobs?" + query, token, {signal: controller.signal});
+    if (jobFetch !== controller) return;
     const jobs = data.jobs || [];
-    $("jobs-list").replaceChildren(...jobs.map(jobRow));
-    showMessage("jobs-message", jobs.length ? "" : "暂无下载任务。在客户端添加歌曲后，可在这里查看进度。");
+    const pageCount = Number.isSafeInteger(data.total) && data.total >= 0
+      ? Math.max(1, Math.ceil(data.total / pageSize)) : null;
+    if (pageCount !== null && jobPage >= pageCount) return openJobsPage(pageCount - 1);
+    if (pageCount === null && !jobs.length && jobPage > 0) return openJobsPage(0);
+    renderJobs(jobs);
+    $("jobs-pages").hidden = !jobs.length;
+    $("jobs-prev").disabled = jobPage === 0;
+    $("jobs-next").disabled = !data.has_more;
+    $("jobs-page").textContent = pageCount === null ? `第 ${jobPage + 1} 页` : `第 ${jobPage + 1} / ${pageCount} 页`;
+    showMessage("jobs-message", jobs.length ? "" : $("job-filter").value ? "当前状态下没有任务。" : "暂无下载任务。");
   } catch (error) {
-    if (current === sessionId) handleError("jobs-message", error);
+    if (jobFetch === controller) handleError("jobs-message", error);
+  } finally {
+    clearTimeout(timeout);
+    if (jobFetch === controller) {
+      jobFetch = null;
+      $("refresh-jobs").disabled = false;
+      if (jobsVisible()) jobPoll = setTimeout(loadJobs, 1500);
+    }
+  }
+}
+
+function setNewJobOpen(open) {
+  $("new-job-form").hidden = !open;
+  $("toggle-new-job").setAttribute("aria-expanded", String(open));
+  $("toggle-new-job").textContent = open ? "收起表单" : "新建下载";
+  if (open) $("job-track").focus();
+}
+
+async function changeQueue(path, body, onSuccess) {
+  if (editingQueue) return;
+  const current = sessionId;
+  editingQueue = true;
+  stopJobUpdates();
+  const controls = document.querySelectorAll("#jobs-list button, #new-job-form input, #create-job, #refresh-jobs");
+  controls.forEach(button => { button.disabled = true; });
+  showMessage("jobs-feedback", "正在提交…");
+  try {
+    const result = await request(path, token, {method: "POST", body});
+    if (current === sessionId) showMessage("jobs-feedback", onSuccess(result), "success");
+  } catch (error) {
+    if (current === sessionId) handleError("jobs-feedback", error);
   } finally {
     if (current === sessionId) {
-      loadingJobs = false;
-      $("refresh-jobs").disabled = false;
+      editingQueue = false;
+      controls.forEach(button => { button.disabled = false; });
+      loadJobs();
     }
   }
 }
@@ -222,6 +364,35 @@ $("logout").addEventListener("click", () => logout());
 $("settings-tab").addEventListener("click", () => selectView("settings"));
 $("jobs-tab").addEventListener("click", () => selectView("jobs"));
 $("refresh-jobs").addEventListener("click", loadJobs);
+$("job-filter").addEventListener("change", () => openJobsPage(0));
+$("jobs-prev").addEventListener("click", () => openJobsPage(Math.max(0, jobPage - 1)));
+$("jobs-next").addEventListener("click", () => openJobsPage(jobPage + 1));
+document.addEventListener("visibilitychange", () => document.hidden ? stopJobUpdates() : loadJobs());
+$("toggle-new-job").addEventListener("click", () => setNewJobOpen($("new-job-form").hidden));
+$("new-job-form").addEventListener("submit", event => {
+  event.preventDefault();
+  for (const id of ["job-source", "job-track", "job-library"]) $(id).value = $(id).value.trim();
+  if (!$("new-job-form").reportValidity()) return;
+  const body = {source: $("job-source").value, track_id: $("job-track").value, library_id: $("job-library").value, title: $("job-title").value.trim()};
+  changeQueue("v1/jobs", body, result => {
+    $("job-track").value = "";
+    $("job-title").value = "";
+    $("job-filter").value = "";
+    jobPage = 0;
+    rememberNavigation();
+    setNewJobOpen(false);
+    $("toggle-new-job").focus();
+    return result.message === "job already exists" ? "该曲目已在任务列表中。" : "已加入下载队列。";
+  });
+});
+$("jobs-list").addEventListener("click", event => {
+  const button = event.target.closest(".job-action");
+  if (!button || button.hidden) return;
+  const id = button.closest(".job").dataset.id;
+  const action = button.dataset.action;
+  const confirmation = {pause: "任务已暂停。", resume: "任务已继续排队。", retry: "任务已重新排队。"};
+  changeQueue("v1/jobs/" + encodeURIComponent(id) + "/" + action, null, () => confirmation[action]);
+});
 $("settings-form").addEventListener("input", () => {
   showMessage("save-message", updateEditor() ? "有未保存的更改" : "");
 });
@@ -236,7 +407,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   $("save").textContent = "正在保存…";
   showMessage("save-message", "");
   try {
-    const saved = await request("v1/settings", token, patch);
+    const saved = await request("v1/settings", token, {method: "PATCH", body: patch});
     if (current !== sessionId) return;
     displaySettings(saved);
     showMessage("save-message", saved.restart_required ? "配置已保存，重启后生效。" : "配置已保存。", "success");

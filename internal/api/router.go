@@ -41,6 +41,8 @@ func SetupRouter(
 		v1.POST("/jobs", jobHandler.Create)
 		v1.GET("/jobs", jobHandler.List)
 		v1.GET("/jobs/:id", jobHandler.Get)
+		v1.POST("/jobs/:id/pause", jobHandler.Pause)
+		v1.POST("/jobs/:id/resume", jobHandler.Resume)
 		v1.POST("/jobs/:id/retry", jobHandler.Retry)
 		v1.POST("/jobs/:id/cancel", jobHandler.Cancel)
 		v1.DELETE("/jobs/:id", jobHandler.Delete)

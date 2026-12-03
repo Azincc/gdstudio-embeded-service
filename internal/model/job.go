@@ -28,13 +28,14 @@ type Job struct {
 	Year              int    `json:"year"`
 
 	// 任务状态
-	Status  string `gorm:"size:32;not null;index" json:"status"` // queued/resolving/downloading/tagging/moving/scanning/done/failed
+	Status  string `gorm:"size:32;not null;index" json:"status"`
 	Message string `gorm:"size:512" json:"message"`
 
 	// 进度信息
-	Progress       int   `json:"progress"` // 0-100
-	TotalBytes     int64 `json:"total_bytes"`
-	CompletedBytes int64 `json:"completed_bytes"`
+	Progress            int   `json:"progress"` // 0-100
+	TotalBytes          int64 `json:"total_bytes"`
+	CompletedBytes      int64 `json:"completed_bytes"`
+	SpeedBytesPerSecond int64 `json:"speed_bytes_per_second"`
 
 	// 结果信息
 	FilePath string `gorm:"size:512" json:"file_path"`
@@ -92,6 +93,7 @@ const (
 	JobStatusQueued      = "queued"
 	JobStatusResolving   = "resolving"
 	JobStatusDownloading = "downloading"
+	JobStatusPaused      = "paused"
 	JobStatusTagging     = "tagging"
 	JobStatusMoving      = "moving"
 	JobStatusScanning    = "scanning"

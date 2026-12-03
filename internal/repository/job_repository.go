@@ -16,6 +16,13 @@ type JobRepository struct {
 
 var errJobAlreadyClaimed = errors.New("job already claimed")
 
+var downloadableStatuses = []string{model.JobStatusQueued, model.JobStatusResolving, model.JobStatusDownloading}
+
+var processingStatuses = []string{
+	model.JobStatusResolving, model.JobStatusDownloading,
+	model.JobStatusTagging, model.JobStatusMoving, model.JobStatusScanning,
+}
+
 // NewJobRepository 创建任务仓库
 func NewJobRepository(db *gorm.DB) *JobRepository {
 	return &JobRepository{db: db}
@@ -49,7 +56,12 @@ func (r *JobRepository) FindByIdempotencyKey(key string) (*model.Job, error) {
 	return &job, nil
 }
 
-// UpdateLeased 更新任务业务字段，但不会覆盖状态和租约。
+// Worker writes are fenced even while a paused task is still winding down.
+func (r *JobRepository) activeLease(id, owner string) *gorm.DB {
+	return r.db.Model(&model.Job{}).Where("id = ? AND lease_owner = ? AND status IN ?", id, owner, processingStatuses)
+}
+
+// UpdateLeased 更新任务业务字段，传输计数由 UpdateProgress 单独写入。
 func (r *JobRepository) UpdateLeased(job *model.Job, leaseOwner string) error {
 	updates := map[string]interface{}{
 		"pic_id":              job.PicID,
@@ -63,18 +75,13 @@ func (r *JobRepository) UpdateLeased(job *model.Job, leaseOwner string) error {
 		"track_number":        job.TrackNumber,
 		"year":                job.Year,
 		"message":             job.Message,
-		"progress":            job.Progress,
-		"total_bytes":         job.TotalBytes,
-		"completed_bytes":     job.CompletedBytes,
 		"file_path":           job.FilePath,
 		"file_size":           job.FileSize,
 		"duration":            job.Duration,
 		"bitrate":             job.Bitrate,
 		"updated_at":          time.Now(),
 	}
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", job.ID, leaseOwner, model.JobStatusCancelled).
-		Updates(updates)
+	result := r.activeLease(job.ID, leaseOwner).Updates(updates)
 	return r.leasedUpdateError(result, job.ID)
 }
 
@@ -85,21 +92,39 @@ func (r *JobRepository) Touch(id string) error {
 		Update("updated_at", time.Now()).Error
 }
 
-// ResetForRetry 把失败任务重新放回队列。
+func (r *JobRepository) Pause(id string) error {
+	result := r.db.Model(&model.Job{}).Where("id = ? AND status IN ?", id, downloadableStatuses).
+		Updates(map[string]interface{}{
+			"status": model.JobStatusPaused, "message": "", "speed_bytes_per_second": 0,
+		})
+	return r.transitionResult(result, id, model.JobStatusPaused)
+}
+
+func (r *JobRepository) Resume(id string) error {
+	// Keep an in-flight lease until the old writer closes its file and releases
+	// it. If the process died, ClaimNextQueued can take over after expiration.
+	result := r.db.Model(&model.Job{}).Where("id = ? AND status = ?", id, model.JobStatusPaused).
+		Updates(map[string]interface{}{"status": model.JobStatusQueued, "message": "", "error": ""})
+	return r.transitionResult(result, id, model.JobStatusQueued)
+}
+
+// ResetForRetry 把失败任务重新放回队列，同时保留传输断点。
 func (r *JobRepository) ResetForRetry(id string) error {
 	now := time.Now()
-	return r.db.Model(&model.Job{}).
+	result := r.db.Model(&model.Job{}).
 		Where("id = ? AND status = ?", id, model.JobStatusFailed).
 		Updates(map[string]interface{}{
-			"status":           model.JobStatusQueued,
-			"error":            "",
-			"message":          "retrying",
-			"progress":         0,
-			"completed_bytes":  0,
-			"lease_owner":      "",
-			"lease_expires_at": nil,
-			"updated_at":       now,
-		}).Error
+			"status":                 model.JobStatusQueued,
+			"error":                  "",
+			"message":                "retrying",
+			"speed_bytes_per_second": 0,
+			"retry_count":            gorm.Expr("retry_count + 1"),
+			"last_retry_at":          now,
+			"lease_owner":            "",
+			"lease_expires_at":       nil,
+			"updated_at":             now,
+		})
+	return r.transitionResult(result, id, "")
 }
 
 // Cancel 将非终态任务原子标记为取消，并立即撤销其租约。
@@ -111,12 +136,17 @@ func (r *JobRepository) Cancel(id string) error {
 			model.JobStatusCancelled,
 		}).
 		Updates(map[string]interface{}{
-			"status":           model.JobStatusCancelled,
-			"message":          "cancelled by user",
-			"lease_owner":      "",
-			"lease_expires_at": nil,
-			"updated_at":       time.Now(),
+			"status":                 model.JobStatusCancelled,
+			"message":                "cancelled by user",
+			"speed_bytes_per_second": 0,
+			"lease_owner":            "",
+			"lease_expires_at":       nil,
+			"updated_at":             time.Now(),
 		})
+	return r.transitionResult(result, id, model.JobStatusCancelled)
+}
+
+func (r *JobRepository) transitionResult(result *gorm.DB, id, idempotentStatus string) error {
 	if result.Error != nil {
 		return result.Error
 	}
@@ -128,19 +158,18 @@ func (r *JobRepository) Cancel(id string) error {
 	if err != nil {
 		return err
 	}
-	if job.Status == model.JobStatusCancelled {
+	if idempotentStatus != "" && job.Status == idempotentStatus {
 		return nil
 	}
-	return fmt.Errorf("cannot cancel job in status %s", job.Status)
+	return fmt.Errorf("%w: %s", ErrJobStateConflict, job.Status)
 }
 
-// IsCancelled 查询任务是否已经被用户取消。
-func (r *JobRepository) IsCancelled(id string) (bool, error) {
-	var job model.Job
-	if err := r.db.Select("status").Where("id = ?", id).First(&job).Error; err != nil {
-		return false, err
-	}
-	return job.Status == model.JobStatusCancelled, nil
+// LeaseActive detects cancellations, pauses, and paused tasks queued again
+// before their previous worker has observed the pause.
+func (r *JobRepository) LeaseActive(id, owner string) (bool, error) {
+	var count int64
+	err := r.activeLease(id, owner).Count(&count).Error
+	return count != 0, err
 }
 
 // UpdateStatus 更新租约持有者所处理任务的状态。
@@ -153,63 +182,60 @@ func (r *JobRepository) UpdateStatus(id, leaseOwner, status, message string) err
 		updates["message"] = message
 	}
 
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", id, leaseOwner, model.JobStatusCancelled).
-		Updates(updates)
+	result := r.activeLease(id, leaseOwner).Updates(updates)
 	return r.leasedUpdateError(result, id)
 }
 
 // UpdateProgress 更新任务进度
-func (r *JobRepository) UpdateProgress(id, leaseOwner string, progress int, completedBytes, totalBytes int64) error {
+func (r *JobRepository) UpdateProgress(id, leaseOwner string, progress int, completedBytes, totalBytes, speedBytesPerSecond int64) error {
+	values := map[string]interface{}{
+		"progress": progress, "completed_bytes": completedBytes,
+		"total_bytes": totalBytes, "speed_bytes_per_second": speedBytesPerSecond,
+	}
 	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", id, leaseOwner, model.JobStatusCancelled).
-		Updates(map[string]interface{}{
-			"progress":        progress,
-			"completed_bytes": completedBytes,
-			"total_bytes":     totalBytes,
-			"updated_at":      time.Now(),
-		})
+		Where("id = ? AND lease_owner = ? AND status = ?", id, leaseOwner, model.JobStatusDownloading).
+		Updates(values)
+	if result.Error != nil || result.RowsAffected > 0 {
+		return result.Error
+	}
+	// A stopping writer can report the bytes it flushed before yielding the
+	// lease. It cannot reactivate the job, publish speed or overwrite a new owner.
+	values["speed_bytes_per_second"] = 0
+	result = r.db.Model(&model.Job{}).
+		Where("id = ? AND lease_owner = ? AND status IN ?", id, leaseOwner, []string{model.JobStatusPaused, model.JobStatusQueued}).
+		Updates(values)
+	if result.Error == nil && result.RowsAffected > 0 {
+		return ErrJobPaused
+	}
 	return r.leasedUpdateError(result, id)
 }
 
 // MarkFailed 标记任务失败
 func (r *JobRepository) MarkFailed(id, leaseOwner string, err error) error {
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", id, leaseOwner, model.JobStatusCancelled).
-		Updates(map[string]interface{}{
-			"status":           model.JobStatusFailed,
-			"error":            err.Error(),
-			"lease_owner":      "",
-			"lease_expires_at": nil,
-			"updated_at":       time.Now(),
-		})
+	result := r.activeLease(id, leaseOwner).Updates(map[string]interface{}{
+		"status":                 model.JobStatusFailed,
+		"speed_bytes_per_second": 0,
+		"error":                  err.Error(),
+		"lease_owner":            "",
+		"lease_expires_at":       nil,
+		"updated_at":             time.Now(),
+	})
 	return r.leasedUpdateError(result, id)
 }
 
 // MarkDone 标记任务完成
 func (r *JobRepository) MarkDone(id, leaseOwner, filePath string, fileSize int64) error {
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", id, leaseOwner, model.JobStatusCancelled).
-		Updates(map[string]interface{}{
-			"status":           model.JobStatusDone,
-			"file_path":        filePath,
-			"file_size":        fileSize,
-			"progress":         100,
-			"lease_owner":      "",
-			"lease_expires_at": nil,
-			"updated_at":       time.Now(),
-		})
+	result := r.activeLease(id, leaseOwner).Updates(map[string]interface{}{
+		"status":                 model.JobStatusDone,
+		"speed_bytes_per_second": 0,
+		"file_path":              filePath,
+		"file_size":              fileSize,
+		"progress":               100,
+		"lease_owner":            "",
+		"lease_expires_at":       nil,
+		"updated_at":             time.Now(),
+	})
 	return r.leasedUpdateError(result, id)
-}
-
-// ListByStatus 根据状态查询任务列表
-func (r *JobRepository) ListByStatus(status string, limit int) ([]*model.Job, error) {
-	var jobs []*model.Job
-	err := r.db.Where("status = ?", status).
-		Order("created_at DESC").
-		Limit(limit).
-		Find(&jobs).Error
-	return jobs, err
 }
 
 // ClaimNextPostProcess 原子领取一条可处理或租约已过期的后处理任务。
@@ -272,27 +298,6 @@ func (r *JobRepository) ClaimNextPostProcess(owner string, leaseDuration time.Du
 	return claimed, nil
 }
 
-// ListRecent 查询最近的任务
-func (r *JobRepository) ListRecent(limit int) ([]*model.Job, error) {
-	var jobs []*model.Job
-	err := r.db.Order("created_at DESC").
-		Limit(limit).
-		Find(&jobs).Error
-	return jobs, err
-}
-
-// IncrementRetry 增加重试次数
-func (r *JobRepository) IncrementRetry(id string) error {
-	now := time.Now()
-	return r.db.Model(&model.Job{}).
-		Where("id = ?", id).
-		Updates(map[string]interface{}{
-			"retry_count":   gorm.Expr("retry_count + 1"),
-			"last_retry_at": &now,
-			"updated_at":    now,
-		}).Error
-}
-
 // CountByStatus 统计指定状态的任务数量
 func (r *JobRepository) CountByStatus(status string) (int64, error) {
 	var count int64
@@ -305,14 +310,11 @@ func (r *JobRepository) ClaimNextQueued(owner string, leaseDuration time.Duratio
 	var claimed *model.Job
 	now := time.Now()
 	expiresAt := now.Add(leaseDuration)
-	recoverableStatuses := []string{model.JobStatusResolving, model.JobStatusDownloading}
-
 	err := r.db.Transaction(func(tx *gorm.DB) error {
 		var job model.Job
 		result := tx.Where(
-			"status = ? OR (status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))",
-			model.JobStatusQueued,
-			recoverableStatuses,
+			"status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+			downloadableStatuses,
 			now,
 		).
 			Order("created_at ASC").
@@ -327,21 +329,19 @@ func (r *JobRepository) ClaimNextQueued(owner string, leaseDuration time.Duratio
 
 		updateResult := tx.Model(&model.Job{}).
 			Where(
-				"id = ? AND (status = ? OR (status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))",
+				"id = ? AND status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
 				job.ID,
-				model.JobStatusQueued,
-				recoverableStatuses,
+				job.Status,
 				now,
 			).
 			Updates(map[string]interface{}{
-				"status":           model.JobStatusResolving,
-				"message":          "",
-				"error":            "",
-				"progress":         0,
-				"completed_bytes":  0,
-				"lease_owner":      owner,
-				"lease_expires_at": expiresAt,
-				"updated_at":       now,
+				"status":                 model.JobStatusResolving,
+				"message":                "",
+				"error":                  "",
+				"speed_bytes_per_second": 0,
+				"lease_owner":            owner,
+				"lease_expires_at":       expiresAt,
+				"updated_at":             now,
 			})
 		if updateResult.Error != nil {
 			return updateResult.Error
@@ -353,8 +353,7 @@ func (r *JobRepository) ClaimNextQueued(owner string, leaseDuration time.Duratio
 		job.Status = model.JobStatusResolving
 		job.Message = ""
 		job.Error = ""
-		job.Progress = 0
-		job.CompletedBytes = 0
+		job.SpeedBytesPerSecond = 0
 		job.LeaseOwner = owner
 		job.LeaseExpiresAt = &expiresAt
 		job.UpdatedAt = now
@@ -373,25 +372,19 @@ func (r *JobRepository) ClaimNextQueued(owner string, leaseDuration time.Duratio
 
 // QueuePostProcess 把下载完成的任务交给独立后处理循环，并释放当前租约。
 func (r *JobRepository) QueuePostProcess(id, leaseOwner string) error {
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status <> ?", id, leaseOwner, model.JobStatusCancelled).
-		Updates(map[string]interface{}{
-			"status":           model.JobStatusTagging,
-			"lease_owner":      "",
-			"lease_expires_at": nil,
-			"updated_at":       time.Now(),
-		})
+	result := r.activeLease(id, leaseOwner).Updates(map[string]interface{}{
+		"status":                 model.JobStatusTagging,
+		"speed_bytes_per_second": 0,
+		"lease_owner":            "",
+		"lease_expires_at":       nil,
+		"updated_at":             time.Now(),
+	})
 	return r.leasedUpdateError(result, id)
 }
 
 // RenewLease 延长任务租约。
 func (r *JobRepository) RenewLease(id, leaseOwner string, leaseDuration time.Duration) error {
-	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND lease_owner = ? AND status NOT IN ?", id, leaseOwner, []string{
-			model.JobStatusDone,
-			model.JobStatusFailed,
-			model.JobStatusCancelled,
-		}).
+	result := r.activeLease(id, leaseOwner).
 		Update("lease_expires_at", time.Now().Add(leaseDuration))
 	return r.leasedUpdateError(result, id)
 }
@@ -401,8 +394,9 @@ func (r *JobRepository) ReleaseLease(id, leaseOwner string) error {
 	return r.db.Model(&model.Job{}).
 		Where("id = ? AND lease_owner = ?", id, leaseOwner).
 		Updates(map[string]interface{}{
-			"lease_owner":      "",
-			"lease_expires_at": nil,
+			"lease_owner":            "",
+			"lease_expires_at":       nil,
+			"speed_bytes_per_second": 0,
 		}).Error
 }
 
@@ -421,12 +415,19 @@ func (r *JobRepository) leasedUpdateError(result *gorm.DB, id string) error {
 	if job.Status == model.JobStatusCancelled {
 		return ErrJobCancelled
 	}
+	if job.Status == model.JobStatusPaused || job.Status == model.JobStatusQueued {
+		return ErrJobPaused
+	}
 	return ErrLeaseLost
 }
 
 // Delete 永久删除任务（用于 force 重新下载时清除幂等记录）
 func (r *JobRepository) Delete(id string) error {
-	return r.db.Unscoped().Where("id = ?", id).Delete(&model.Job{}).Error
+	result := r.db.Unscoped().Where("id = ?", id).Delete(&model.Job{})
+	if result.Error == nil && result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return result.Error
 }
 
 // DeleteOldJobs 删除旧任务（已完成或失败超过指定天数）
@@ -447,6 +448,9 @@ func InitDB(db *gorm.DB) error {
 	}
 
 	// 创建索引
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_jobs_history ON jobs(deleted_at, created_at DESC, id DESC) WHERE deleted_at IS NULL").Error; err != nil {
+		return fmt.Errorf("failed to create job history index: %w", err)
+	}
 	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at DESC)").Error; err != nil {
 		return fmt.Errorf("failed to create index: %w", err)
 	}

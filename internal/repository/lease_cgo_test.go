@@ -20,10 +20,88 @@ func openLeaseTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}); err != nil {
 		t.Fatalf("migrate sqlite failed: %v", err)
 	}
 	return db
+}
+
+func TestPauseResumeFencesPartialDownload(t *testing.T) {
+	repo := NewJobRepository(openLeaseTestDB(t))
+	job := &model.Job{ID: "song", IdempotencyKey: "song", Status: model.JobStatusQueued}
+	if err := repo.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(owner string, wantJob bool) {
+		t.Helper()
+		got, err := repo.ClaimNextQueued(owner, time.Minute)
+		if err != nil || (got != nil) != wantJob {
+			t.Fatalf("claim by %s: job=%v err=%v", owner, got, err)
+		}
+	}
+	claim("old", true)
+	if err := repo.UpdateStatus(job.ID, "old", model.JobStatusDownloading, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateProgress(job.ID, "old", 25, 256, 1024, 128); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Pause(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim("new", false)
+	if active, err := repo.LeaseActive(job.ID, "old"); active || err != nil {
+		t.Fatalf("paused writer still active: %v, %v", active, err)
+	}
+	// The API may receive Resume before the old worker has closed its file.
+	if err := repo.Resume(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim("new", false)
+	if err := repo.UpdateProgress(job.ID, "old", 50, 512, 1024, 1024); !errors.Is(err, ErrJobPaused) {
+		t.Fatalf("expected a final stopping-writer checkpoint, got %v", err)
+	}
+	if err := repo.MarkFailed(job.ID, "old", errors.New("interrupted")); !errors.Is(err, ErrJobPaused) {
+		t.Fatalf("old writer changed the queued resume: %v", err)
+	}
+	if err := repo.ReleaseLease(job.ID, "old"); err != nil {
+		t.Fatal(err)
+	}
+	claim("new", true)
+	if err := repo.UpdateStatus(job.ID, "new", model.JobStatusDownloading, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateProgress(job.ID, "old", 10, 100, 1024, 500); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale progress was accepted: %v", err)
+	}
+	if err := repo.MarkFailed(job.ID, "new", errors.New("network timeout")); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetForRetry(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetForRetry(job.ID); !errors.Is(err, ErrJobStateConflict) {
+		t.Fatalf("duplicate retry: %v", err)
+	}
+	stored, err := repo.FindByID(job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != model.JobStatusQueued || stored.CompletedBytes != 512 || stored.TotalBytes != 1024 ||
+		stored.Progress != 50 || stored.SpeedBytesPerSecond != 0 || stored.RetryCount != 1 {
+		t.Fatalf("unexpected queued retry: %+v", stored)
+	}
+	if err := repo.Delete(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Delete(job.ID); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("repeat delete: %v", err)
+	}
 }
 
 func TestExpiredDownloadLeaseIsRecoveredAndCancellationIsFenced(t *testing.T) {

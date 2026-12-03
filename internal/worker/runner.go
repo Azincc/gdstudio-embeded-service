@@ -18,7 +18,7 @@ type runnerRepository interface {
 	ClaimNextPostProcess(owner string, leaseDuration time.Duration, statuses []string) (*model.Job, error)
 	RenewLease(id, owner string, leaseDuration time.Duration) error
 	ReleaseLease(id, owner string) error
-	IsCancelled(id string) (bool, error)
+	LeaseActive(id, owner string) (bool, error)
 }
 
 type runnerTask interface {
@@ -129,7 +129,7 @@ func (r *Runner) loop(ctx context.Context, slot int) {
 		})
 
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, repository.ErrJobCancelled) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, repository.ErrJobCancelled) || errors.Is(err, repository.ErrJobPaused) {
 				log.Info("job processing cancelled", zap.String("job_id", job.ID))
 			} else {
 				log.Warn("job processing finished with error",
@@ -207,10 +207,13 @@ func (r *Runner) runLeased(
 	taskCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
-	go r.watchLease(taskCtx, jobID, owner, cancel, done)
+	go func() {
+		defer close(done)
+		r.watchLease(taskCtx, jobID, owner, cancel)
+	}()
 	err := process(taskCtx)
-	close(done)
 	cancel()
+	<-done
 
 	if releaseErr := r.repo.ReleaseLease(jobID, owner); releaseErr != nil {
 		r.logger.Warn("failed to release job lease",
@@ -226,7 +229,6 @@ func (r *Runner) watchLease(
 	jobID string,
 	owner string,
 	cancel context.CancelFunc,
-	done <-chan struct{},
 ) {
 	pollTicker := time.NewTicker(500 * time.Millisecond)
 	heartbeatTicker := time.NewTicker(repository.DefaultLeaseHeartbeat)
@@ -237,18 +239,15 @@ func (r *Runner) watchLease(
 		select {
 		case <-ctx.Done():
 			return
-		case <-done:
-			return
 		case <-pollTicker.C:
-			cancelled, err := r.repo.IsCancelled(jobID)
+			active, err := r.repo.LeaseActive(jobID, owner)
 			if err != nil {
-				r.logger.Warn("failed to check job cancellation",
+				r.logger.Warn("failed to check active lease",
 					zap.String("job_id", jobID),
 					zap.Error(err))
 				continue
 			}
-			if cancelled {
-				r.logger.Info("cancelling active job", zap.String("job_id", jobID))
+			if !active {
 				cancel()
 				return
 			}

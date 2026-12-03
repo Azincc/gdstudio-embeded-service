@@ -52,10 +52,10 @@ func (r *fakeRunnerRepo) RenewLease(string, string, time.Duration) error { retur
 
 func (r *fakeRunnerRepo) ReleaseLease(string, string) error { return nil }
 
-func (r *fakeRunnerRepo) IsCancelled(string) (bool, error) {
+func (r *fakeRunnerRepo) LeaseActive(string, string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.cancelled, nil
+	return !r.cancelled, nil
 }
 
 func (r *fakeRunnerRepo) cancelActiveJob() {

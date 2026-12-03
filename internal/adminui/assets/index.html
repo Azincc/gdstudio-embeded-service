@@ -83,9 +83,35 @@
         </form>
       </section>
       <section id="jobs-view" aria-labelledby="jobs-title" hidden>
-        <div class="page-heading jobs-heading"><div><h1 id="jobs-title" tabindex="-1">下载任务</h1><p class="subtitle">查看最近 50 个任务的状态与进度。</p></div><button id="refresh-jobs" class="secondary" type="button">刷新</button></div>
+        <div class="page-heading jobs-heading"><h1 id="jobs-title" tabindex="-1">下载任务</h1><button id="toggle-new-job" class="primary" type="button" aria-controls="new-job-form" aria-expanded="false">新建下载</button></div>
+        <form id="new-job-form" class="new-job" method="post" hidden>
+          <div class="new-job-fields">
+            <div class="field"><label for="job-source">音源</label><input id="job-source" list="job-sources" value="netease" placeholder="netease" required spellcheck="false" maxlength="32"><datalist id="job-sources"><option value="netease">网易云音乐</option><option value="kuwo">酷我</option><option value="joox">JOOX</option><option value="bilibili">哔哩哔哩</option></datalist></div>
+            <div class="field"><label for="job-track">曲目 ID</label><input id="job-track" placeholder="输入音源中的曲目 ID" required maxlength="64" spellcheck="false"></div>
+            <div class="field"><label for="job-library">音乐库 ID</label><input id="job-library" value="default" required maxlength="64" spellcheck="false"></div>
+            <div class="field"><label for="job-title">歌名（选填）</label><input id="job-title" maxlength="255"></div>
+          </div>
+          <button type="submit" id="create-job" class="primary">加入下载队列</button>
+        </form>
+        <p class="message jobs-feedback" id="jobs-feedback" role="status"></p>
+        <div class="jobs-toolbar">
+          <div class="jobs-filter"><label for="job-filter">状态</label><select id="job-filter"><option value="">全部状态</option><option value="queued">排队中</option><option value="resolving">正在解析</option><option value="downloading">下载中</option><option value="paused">已暂停</option><option value="tagging">写入标签</option><option value="moving">移入音乐库</option><option value="scanning">扫描中</option><option value="done">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select></div>
+          <button id="refresh-jobs" class="secondary" type="button">刷新</button>
+        </div>
         <p class="message jobs-message" id="jobs-message" role="status" aria-live="polite"></p>
         <ul id="jobs-list"></ul>
+        <nav class="jobs-pages" id="jobs-pages" aria-label="下载任务翻页" hidden><button id="jobs-prev" class="secondary" type="button">上一页</button><span id="jobs-page"></span><button id="jobs-next" class="secondary" type="button">下一页</button></nav>
+        <template id="job-template">
+          <li class="job">
+            <div class="job-heading"><div><strong class="job-title"></strong><small class="job-detail"></small></div><span class="job-status"></span></div>
+            <div class="job-progress"><progress aria-label="下载进度" max="100"></progress><span class="job-percent"></span></div>
+            <div class="job-bottom">
+              <dl class="job-metrics"><div><dt>已下载</dt><dd class="job-completed"></dd></div><div><dt>总大小</dt><dd class="job-total"></dd></div><div><dt>剩余</dt><dd class="job-remaining"></dd></div><div><dt>下载速度</dt><dd class="job-speed"></dd></div></dl>
+              <button type="button" class="secondary job-action" hidden></button>
+            </div>
+            <p class="job-error" hidden></p>
+          </li>
+        </template>
       </section>
     </main>
   </div>
