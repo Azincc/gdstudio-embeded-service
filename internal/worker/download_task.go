@@ -35,6 +35,7 @@ type DownloadPayload struct {
 	PicID      string `json:"pic_id,omitempty"`
 	LyricID    string `json:"lyric_id,omitempty"`
 	LibraryID  string `json:"library_id"`
+	Quality    string `json:"quality"`
 	LeaseOwner string `json:"-"`
 }
 
@@ -258,6 +259,7 @@ func PayloadFromJob(job *model.Job) *DownloadPayload {
 		PicID:      picID,
 		LyricID:    lyricID,
 		LibraryID:  job.LibraryID,
+		Quality:    job.Quality,
 		LeaseOwner: job.LeaseOwner,
 	}
 }
@@ -291,9 +293,10 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 }
 
 func (t *DownloadTask) resolveAudio(ctx context.Context, payload *DownloadPayload) (*gdstudio.URLResult, error) {
-	result, err := t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, model.DownloadQuality)
+	quality := model.RequestedDownloadQuality(payload.Quality)
+	result, err := t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, quality)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve audio at br=%d: %w", model.DownloadQuality, err)
+		return nil, fmt.Errorf("failed to resolve audio at br=%d: %w", quality, err)
 	}
 	return result, nil
 }

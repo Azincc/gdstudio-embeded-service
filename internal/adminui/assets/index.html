@@ -107,7 +107,10 @@
             <div class="job-progress"><progress aria-label="下载进度" max="100"></progress><span class="job-percent"></span></div>
             <div class="job-bottom">
               <dl class="job-metrics"><div><dt>已下载</dt><dd class="job-completed"></dd></div><div><dt>总大小</dt><dd class="job-total"></dd></div><div><dt>剩余</dt><dd class="job-remaining"></dd></div><div><dt>下载速度</dt><dd class="job-speed"></dd></div></dl>
-              <button type="button" class="secondary job-action" hidden></button>
+              <div class="job-actions" hidden>
+                <button type="button" class="secondary job-action job-main-action"></button>
+                <button type="button" class="secondary job-action job-lower-action" data-action="retry-lower" hidden>以更低的音质重试</button>
+              </div>
             </div>
             <p class="job-error" hidden></p>
           </li>

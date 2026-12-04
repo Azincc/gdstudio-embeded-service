@@ -223,7 +223,9 @@ function updateJobRow(row, job) {
   const title = job.title || job.track_id || job.id;
   field(".job-title").textContent = title;
   const bitrate = job.bitrate > 0 ? job.bitrate + " kbps" : "";
-  field(".job-detail").textContent = [job.artist, job.source, bitrate].filter(Boolean).join(" · ");
+  const quality = job.requested_quality && (job.status === "failed" || job.requested_quality < 999)
+    ? `请求档位 ${job.requested_quality}` : "";
+  field(".job-detail").textContent = [job.artist, job.source, bitrate, quality].filter(Boolean).join(" · ");
   const status = field(".job-status");
   status.className = "job-status";
   if (Object.hasOwn(statuses, job.status)) status.classList.add(job.status === "downloading" ? "active" : job.status);
@@ -248,15 +250,24 @@ function updateJobRow(row, job) {
   const error = field(".job-error");
   error.textContent = job.status === "failed" ? job.error || "" : "";
   error.hidden = !error.textContent;
-  const button = field(".job-action");
+  const button = field(".job-main-action");
+  const lower = field(".job-lower-action");
   const action = Object.hasOwn(jobActions, job.status) && jobActions[job.status];
-  button.hidden = !action;
+  field(".job-actions").hidden = !action;
   if (action) {
     button.dataset.action = action;
     button.textContent = actionLabels[action];
     button.setAttribute("aria-label", actionLabels[action] + " " + title);
     button.disabled = editingQueue;
   }
+  lower.hidden = action !== "retry" || !job.next_lower_quality;
+  if (!lower.hidden) {
+    const label = `以更低的音质重试（${job.next_lower_quality}）`;
+    lower.textContent = label;
+    lower.setAttribute("aria-label", `${label} ${title}`);
+    lower.disabled = editingQueue;
+  }
+  row.dataset.retryCount = job.retry_count ?? 0;
 }
 
 function renderJobs(jobs) {
@@ -388,10 +399,15 @@ $("new-job-form").addEventListener("submit", event => {
 $("jobs-list").addEventListener("click", event => {
   const button = event.target.closest(".job-action");
   if (!button || button.hidden) return;
-  const id = button.closest(".job").dataset.id;
-  const action = button.dataset.action;
-  const confirmation = {pause: "任务已暂停。", resume: "任务已继续排队。", retry: "任务已重新排队。"};
-  changeQueue("v1/jobs/" + encodeURIComponent(id) + "/" + action, null, () => confirmation[action]);
+  const row = button.closest(".job");
+  const path = "v1/jobs/" + encodeURIComponent(row.dataset.id) + "/";
+  if (button.dataset.action === "retry" || button.dataset.action === "retry-lower") {
+    const body = {lower_quality: button.dataset.action === "retry-lower", retry_count: Number(row.dataset.retryCount)};
+    changeQueue(path + "retry", body, result => `已按 ${result.requested_quality} 档重新排队。`);
+  } else {
+    const action = button.dataset.action;
+    changeQueue(path + action, null, () => action === "pause" ? "任务已暂停。" : "任务已继续排队。");
+  }
 });
 $("settings-form").addEventListener("input", () => {
   showMessage("save-message", updateEditor() ? "有未保存的更改" : "");

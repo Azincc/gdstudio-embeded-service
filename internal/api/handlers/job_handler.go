@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -64,6 +65,20 @@ type CreateJobResponse struct {
 	JobID   string `json:"job_id"`
 	Status  string `json:"status"`
 	Message string `json:"message,omitempty"`
+}
+
+type jobResponse struct {
+	*model.Job
+	RequestedQuality int `json:"requested_quality"`
+	NextLowerQuality int `json:"next_lower_quality,omitempty"`
+}
+
+func describeJob(job *model.Job) jobResponse {
+	response := jobResponse{Job: job, RequestedQuality: model.RequestedDownloadQuality(job.Quality)}
+	if job.Status == model.JobStatusFailed {
+		response.NextLowerQuality = model.LowerDownloadQuality(job.Quality)
+	}
+	return response
 }
 
 // Create 创建任务
@@ -169,7 +184,7 @@ func (h *JobHandler) Get(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, job)
+	c.JSON(http.StatusOK, describeJob(job))
 }
 
 // List 列出任务
@@ -192,8 +207,12 @@ func (h *JobHandler) List(c *gin.Context) {
 		return
 	}
 
+	jobs := make([]jobResponse, 0, len(page.Jobs))
+	for _, job := range page.Jobs {
+		jobs = append(jobs, describeJob(job))
+	}
 	response := gin.H{
-		"jobs":     page.Jobs,
+		"jobs":     jobs,
 		"count":    len(page.Jobs),
 		"total":    page.Total,
 		"has_more": page.Total-int64(offset) > int64(len(page.Jobs)),
@@ -214,17 +233,40 @@ func (h *JobHandler) Resume(c *gin.Context) {
 }
 
 func (h *JobHandler) Retry(c *gin.Context) {
-	h.changeState(c, h.repo.ResetForRetry, model.JobStatusQueued, "job queued for retry")
+	var request struct {
+		LowerQuality bool `json:"lower_quality"`
+		RetryCount   *int `json:"retry_count"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的重试参数"})
+		return
+	}
+	id := c.Param("id")
+	quality, err := h.repo.ResetForRetry(id, request.LowerQuality, request.RetryCount)
+	if err != nil {
+		h.writeJobStateError(c, id, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"job_id": id, "status": model.JobStatusQueued, "message": "job queued for retry", "requested_quality": quality,
+	})
 }
 
 func (h *JobHandler) changeState(c *gin.Context, update func(string) error, status, message string) {
 	id := c.Param("id")
-	err := update(id)
+	if err := update(id); err != nil {
+		h.writeJobStateError(c, id, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"job_id": id, "status": status, "message": message})
+}
+
+func (h *JobHandler) writeJobStateError(c *gin.Context, id string, err error) {
 	switch {
-	case err == nil:
-		c.JSON(http.StatusOK, gin.H{"job_id": id, "status": status, "message": message})
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+	case errors.Is(err, repository.ErrLowestQuality):
+		c.JSON(http.StatusConflict, gin.H{"error": "当前已是最低音质，可直接重试"})
 	case errors.Is(err, repository.ErrJobStateConflict):
 		c.JSON(http.StatusConflict, gin.H{"error": "任务状态已更改，请刷新后重试"})
 	default:

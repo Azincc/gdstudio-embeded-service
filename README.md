@@ -80,7 +80,7 @@ docker-compose logs -f embed-service
 
 剩余大小至少 8 MiB、支持字节范围请求且有强 ETag 的音频，可以用四路并行下载。暂停会保留各分段，单个分段中断时从各自的断点重连。音源拒绝分段或返回不一致的数据时，服务会恢复为单路下载。
 
-所有下载统一向 GDStudio 请求 `br=999`。取链接失败时只重试 `999`，重试耗尽后任务显示失败。任务显示的实际码率来自 GDStudio 返回的链接信息。
+新任务向 GDStudio 请求 `br=999`。失败任务可选「重试」沿用当前档位，或选「以更低的音质重试」沿 `999 → 740 → 320 → 192 → 128` 降一档后重新排队。手动选择的档位会保留，取链接失败时只在该档重试。实际码率来自 GDStudio 返回的链接信息。
 
 「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
 
@@ -175,7 +175,7 @@ X-API-Key: your-api-key
 
 任务字段 `completed_bytes`、`total_bytes` 和 `speed_bytes_per_second` 分别表示已传字节数、总字节数和每秒传输字节数。`total_bytes` 大于零时可计算剩余量。
 
-使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。
+使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。重试接口默认使用当前档位，传入 `{"lower_quality":true}` 可降一档。可同时传入列表里的 `retry_count`，避免对已重新排队的任务重复降档。
 
 ### 健康检查
 

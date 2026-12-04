@@ -1,13 +1,35 @@
 package model
 
 import (
+	"slices"
+	"strconv"
 	"time"
 
 	"gorm.io/gorm"
 )
 
-// DownloadQuality is the GDStudio quality tier requested by every download.
+// DownloadQuality is the starting GDStudio quality tier for new downloads.
 const DownloadQuality = 999
+
+var downloadQualityTiers = [...]int{DownloadQuality, 740, 320, 192, 128}
+
+// RequestedDownloadQuality maps saved job settings, including legacy values, to a tier.
+func RequestedDownloadQuality(quality string) int {
+	tier, _ := strconv.Atoi(quality)
+	if slices.Contains(downloadQualityTiers[:], tier) {
+		return tier
+	}
+	return DownloadQuality
+}
+
+// LowerDownloadQuality returns the next tier or zero at the lowest tier.
+func LowerDownloadQuality(quality string) int {
+	index := slices.Index(downloadQualityTiers[:], RequestedDownloadQuality(quality))
+	if index == len(downloadQualityTiers)-1 {
+		return 0
+	}
+	return downloadQualityTiers[index+1]
+}
 
 // Job 下载任务模型
 type Job struct {

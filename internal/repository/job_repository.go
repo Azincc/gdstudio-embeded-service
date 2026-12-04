@@ -108,23 +108,41 @@ func (r *JobRepository) Resume(id string) error {
 	return r.transitionResult(result, id, model.JobStatusQueued)
 }
 
-// ResetForRetry 把失败任务重新放回队列，同时保留传输断点。
-func (r *JobRepository) ResetForRetry(id string) error {
+// ResetForRetry requeues a failed job at its current tier or one tier lower.
+func (r *JobRepository) ResetForRetry(id string, lowerQuality bool, expectedRetryCount *int) (int, error) {
+	job, err := r.FindByID(id)
+	if err != nil {
+		return 0, err
+	}
+	if job.Status != model.JobStatusFailed || (expectedRetryCount != nil && job.RetryCount != *expectedRetryCount) {
+		return 0, ErrJobStateConflict
+	}
 	now := time.Now()
+	updates := map[string]interface{}{
+		"status":                 model.JobStatusQueued,
+		"error":                  "",
+		"message":                "retrying",
+		"speed_bytes_per_second": 0,
+		"retry_count":            gorm.Expr("retry_count + 1"),
+		"last_retry_at":          now,
+		"lease_owner":            "",
+		"lease_expires_at":       nil,
+		"updated_at":             now,
+	}
+	quality := model.RequestedDownloadQuality(job.Quality)
+	if lowerQuality {
+		quality = model.LowerDownloadQuality(job.Quality)
+		if quality == 0 {
+			return 0, ErrLowestQuality
+		}
+		updates["quality"] = fmt.Sprint(quality)
+		updates["progress"], updates["completed_bytes"], updates["total_bytes"] = 0, 0, 0
+		updates["bitrate"], updates["file_path"], updates["file_size"] = 0, "", 0
+	}
 	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND status = ?", id, model.JobStatusFailed).
-		Updates(map[string]interface{}{
-			"status":                 model.JobStatusQueued,
-			"error":                  "",
-			"message":                "retrying",
-			"speed_bytes_per_second": 0,
-			"retry_count":            gorm.Expr("retry_count + 1"),
-			"last_retry_at":          now,
-			"lease_owner":            "",
-			"lease_expires_at":       nil,
-			"updated_at":             now,
-		})
-	return r.transitionResult(result, id, "")
+		Where("id = ? AND status = ? AND retry_count = ?", id, model.JobStatusFailed, job.RetryCount).
+		Updates(updates)
+	return quality, r.transitionResult(result, id, "")
 }
 
 // Cancel 将非终态任务原子标记为取消，并立即撤销其租约。

@@ -17,7 +17,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestResolveAudioRequestsOnly999(t *testing.T) {
+func TestResolveAudioStaysOnRequestedQuality(t *testing.T) {
 	const (
 		flac  = `{"url":"https://cdn.test/song.flac","br":652}`
 		mp3   = `{"url":"https://cdn.test/song.mp3","br":192}`
@@ -25,15 +25,17 @@ func TestResolveAudioRequestsOnly999(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name string
+		tier string
 		hits []string
 		body []string
 		want string
 		kbps int
 	}{
-		{"retry 503 at 999", []string{"999", "999"}, []string{"503", flac}, "flac", 652},
-		{"503 persists", []string{"999", "999"}, []string{"503", "503"}, "", 0},
-		{"use the link returned by 999", []string{"999"}, []string{mp3}, "mp3", 192},
-		{"999 unavailable", []string{"999", "999"}, []string{empty, empty}, "", 0},
+		{"retry 503 at 999", "low", []string{"999", "999"}, []string{"503", flac}, "flac", 652},
+		{"503 persists", "999", []string{"999", "999"}, []string{"503", "503"}, "", 0},
+		{"use the link returned by 999", "best", []string{"999"}, []string{mp3}, "mp3", 192},
+		{"999 unavailable", "999", []string{"999", "999"}, []string{empty, empty}, "", 0},
+		{"manual lower tier unavailable", "740", []string{"740", "740"}, []string{empty, empty}, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits []string
@@ -56,7 +58,7 @@ func TestResolveAudioRequestsOnly999(t *testing.T) {
 				gdClient: gdstudio.NewClient(&config.GDStudioConfig{BaseURL: server.URL, RetryCount: 1}, logger, "test"),
 				logger:   logger,
 			}
-			payload := PayloadFromJob(&model.Job{Quality: "low", Source: "netease", TrackID: "old-job"})
+			payload := PayloadFromJob(&model.Job{Quality: tc.tier, Source: "netease", TrackID: "test-job"})
 			result, err := task.resolveAudio(context.Background(), payload)
 			if tc.want == "" {
 				if err == nil || result != nil {

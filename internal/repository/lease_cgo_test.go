@@ -82,10 +82,10 @@ func TestPauseResumeFencesPartialDownload(t *testing.T) {
 	if err := repo.MarkFailed(job.ID, "new", errors.New("network timeout")); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetForRetry(job.ID); err != nil {
-		t.Fatal(err)
+	if tier, err := repo.ResetForRetry(job.ID, false, nil); err != nil || tier != 999 {
+		t.Fatalf("retry = %d, %v", tier, err)
 	}
-	if err := repo.ResetForRetry(job.ID); !errors.Is(err, ErrJobStateConflict) {
+	if _, err := repo.ResetForRetry(job.ID, false, nil); !errors.Is(err, ErrJobStateConflict) {
 		t.Fatalf("duplicate retry: %v", err)
 	}
 	stored, err := repo.FindByID(job.ID)
