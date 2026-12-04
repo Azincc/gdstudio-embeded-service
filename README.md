@@ -177,6 +177,17 @@ X-API-Key: your-api-key
 
 使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。重试接口默认使用当前档位，传入 `{"lower_quality":true}` 可降一档。可同时传入列表里的 `retry_count`，避免对已重新排队的任务重复降档。
 
+### 网易云歌单
+
+以下接口使用同一 `X-API-Key`。
+
+- `GET /v1/external-playlists?query=歌单名称&offset=0` 搜索公开歌单，支持 `limit` 和 `offset` 分页。
+- `GET /v1/external-playlists/{id}` 按原顺序返回曲目和无法读取的曲目数。
+- `POST /v1/playlist-imports/{id}` 传入 `{"library_id":"default"}` 后提交整单导入。可加 `"retry_failed":true` 重试未完成的下载。
+- `GET /v1/playlist-imports/{id}?library_id=default` 查询导入状态。
+
+Embed 会复用曲库里的歌曲和现有下载任务，新下载任务默认使用 `999`。导入由 Worker 持续处理，并在 Embed 配置的 Navidrome 账号下创建私有歌单，按原顺序加入已入库的曲目。
+
 ### 健康检查
 
 ```bash

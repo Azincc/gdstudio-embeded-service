@@ -461,7 +461,7 @@ func (r *JobRepository) DeleteOldJobs(days int) error {
 // InitDB 初始化数据库
 func InitDB(db *gorm.DB) error {
 	// 自动迁移表结构
-	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}); err != nil {
+	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}, &model.PlaylistImport{}); err != nil {
 		return fmt.Errorf("failed to migrate database: %w", err)
 	}
 

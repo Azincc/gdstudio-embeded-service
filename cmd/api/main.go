@@ -86,7 +86,8 @@ func main() {
 	)
 
 	// 设置路由
-	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore))
+	playlistHandler := handlers.NewPlaylistHandler(gdClient, repository.NewPlaylistImportRepository(db), log)
+	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore), playlistHandler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

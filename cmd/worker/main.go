@@ -108,12 +108,13 @@ func main() {
 		log,
 		cfg.Worker.PollInterval,
 	)
+	playlistImports := worker.NewPlaylistImportRunner(repository.NewPlaylistImportRepository(db), jobRepo, naviClient, cfg.Storage.MusicDir, log)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		runner.Run(ctx)
@@ -121,6 +122,10 @@ func main() {
 	go func() {
 		defer wg.Done()
 		metadataRunner.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		playlistImports.Run(ctx)
 	}()
 
 	log.Info("worker started", zap.Int("concurrency", cfg.Worker.MaxConcurrent))
