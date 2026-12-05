@@ -37,7 +37,7 @@ func TestSettingsPersistWithoutSavingInheritedSecrets(t *testing.T) {
 
 	ctx := context.Background()
 	deployment := Config{
-		Navidrome: NavidromeConfig{BaseURL: "http://nav:4533", Password: "from-environment"},
+		Navidrome: NavidromeConfig{BaseURL: "http://nav:4533", Password: "from-environment", Token: "inherited-token", Salt: "inherited-salt"},
 		Worker:    WorkerConfig{MaxConcurrent: 3, PollInterval: 2 * time.Second},
 	}
 	active := deployment
@@ -82,6 +82,7 @@ func TestSettingsPersistWithoutSavingInheritedSecrets(t *testing.T) {
 	view, err = worker.Get(ctx)
 	if err != nil || view.RestartRequired || view.NavidromePasswordSet ||
 		restarted.Navidrome.BaseURL != newServer || restarted.Navidrome.Password != "" ||
+		restarted.Navidrome.Token != "" || restarted.Navidrome.Salt != "" ||
 		restarted.Worker.MaxConcurrent != 5 || restarted.Worker.PollInterval != time.Second {
 		t.Fatalf("saved overrides and current deployment defaults must survive restart: view=%+v err=%v", view, err)
 	}

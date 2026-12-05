@@ -43,13 +43,14 @@ cd gdstudio-embeded-service-prod
 
 wget https://raw.githubusercontent.com/Azincc/gdstudio-embeded-service/main/docker-compose.prod.yml
 
+umask 077
 cat > .env << EOF
 NAVIDROME_BASE_URL=http://your-navidrome:4533
 NAVIDROME_USER=admin
 NAVIDROME_PASSWORD=your_password
 NAVIDROME_MUSIC_DIR=/path/to/music
 WORK_ROOT=/path/to/work-root
-API_KEY=your-secure-api-key
+API_KEY=$(openssl rand -hex 32)
 MAX_CONCURRENT_JOBS=3
 JOB_POLL_INTERVAL=2s
 DOWNLOAD_TIMEOUT=600s
@@ -75,6 +76,7 @@ SQLite 数据文件位于：
 ```bash
 docker pull ghcr.io/azincc/gdstudio-embeded-service:latest
 
+export API_KEY="$(openssl rand -hex 32)"
 docker run -d \
   --name embed-service \
   -p 8080:8080 \
@@ -83,7 +85,7 @@ docker run -d \
   -e NAVIDROME_MUSIC_DIR=/path/to/music \
   -e NAVIDROME_USER=admin \
   -e NAVIDROME_PASSWORD=password \
-  -e API_KEY=change-me \
+  -e API_KEY \
   -e MAX_CONCURRENT_JOBS=3 \
   -e JOB_POLL_INTERVAL=2s \
   -e DOWNLOAD_TIMEOUT=600s \
@@ -113,7 +115,7 @@ curl http://localhost:8080/healthz
 
 ```bash
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: your-api-key"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ## 备份与恢复

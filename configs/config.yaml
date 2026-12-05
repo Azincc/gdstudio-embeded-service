@@ -12,11 +12,14 @@ navidrome:
   username: admin
   password: admin  # 建议使用环境变量
   api_version: 1.16.1
-  scan_timeout: 300s
 
 storage:
   work_dir: /work/tmp
   music_dir: /music/library  # Docker 部署时由 NAVIDROME_MUSIC_DIR 环境变量覆盖
+  # 其他音乐库使用服务可访问的绝对路径，id 对应 Echoes 的 Library ID。
+  # libraries:
+  #   - id: classical
+  #     music_dir: /music/classical
   path_template: "{artist}/{album}/{trackNo:02d} - {title}.{ext}"
   allowed_extensions:
     - mp3
@@ -42,13 +45,14 @@ database:
 
 security:
   api_keys:
-    - key: "dev-api-key-please-change-in-production"
+    - key: ""  # 通过 API_KEY 注入私有密钥
       name: "echo-client"
   rate_limit:
     enabled: true
     requests_per_minute: 60
   allowed_download_hosts:
     - "*.163.com"
+    - "*.music.126.net"
     - "*.kuwo.cn"
     - "*.gdstudio.xyz"
     - "*.qq.com"

@@ -1,6 +1,9 @@
 package worker
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +24,26 @@ func TestLosslessBitrateCandidates(t *testing.T) {
 	}
 }
 
+func TestIdentifyAudioBeforeWritingTags(t *testing.T) {
+	id3 := "ID3\x04\x00\x00\x00\x00\x00\x04TAG!"
+	for _, tc := range []struct{ header, ext string }{
+		{"\xff\xfb\x90\x64", ".mp3"},
+		{id3 + "\xff\xfb\x90\x64", ".mp3"},
+		{id3 + "fLaC", ".flac"},
+		{"fLaC", ".flac"},
+		{"<html>unavailable", ""},
+	} {
+		path := filepath.Join(t.TempDir(), "audio.mp3")
+		if err := os.WriteFile(path, []byte(tc.header+strings.Repeat("\x00", 12)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := audioExtension(path)
+		if got != tc.ext || (err != nil) != (tc.ext == "") {
+			t.Errorf("audioExtension(%q) = %q, %v", tc.header, got, err)
+		}
+	}
+}
+
 func TestResolveAlbumArtistFallsBackToFirstTrackArtist(t *testing.T) {
 	task := &DownloadTask{logger: zap.NewNop()}
 
@@ -37,7 +60,7 @@ func TestWriteRequiredTagsReturnsTaggerFailure(t *testing.T) {
 	task := &DownloadTask{
 		tagger: tagger.NewTagger(zap.NewNop()),
 	}
-	err := task.writeRequiredTags("missing-file.mp3", &model.TrackMetadata{
+	err := task.writeRequiredTags(context.Background(), "missing-file.mp3", &model.TrackMetadata{
 		Title:  "Song",
 		Artist: "Artist",
 	})

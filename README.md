@@ -36,13 +36,14 @@
 wget https://raw.githubusercontent.com/Azincc/gdstudio-embeded-service/main/docker-compose.prod.yml
 
 # 2. 创建 .env 文件
+umask 077
 cat > .env << EOF
 NAVIDROME_BASE_URL=http://your-navidrome:4533
 NAVIDROME_USER=admin
 NAVIDROME_PASSWORD=your_password
 NAVIDROME_MUSIC_DIR=/path/to/music
 WORK_ROOT=/path/to/embed-data
-API_KEY=your-secure-api-key
+API_KEY=$(openssl rand -hex 32)
 EOF
 
 # 3. 启动服务
@@ -76,6 +77,10 @@ docker-compose logs -f embed-service
 
 打开服务根地址（默认 [http://localhost:5434/](http://localhost:5434/)），使用部署时配置的私有 `API_KEY` 登录。「下载任务」支持新建任务、暂停、继续和失败重试。下载期间会显示实时速度、已下载量，以及音源提供文件长度时的完成百分比、总大小和剩余大小。暂停会保留临时文件；继续时会重新取链接，音源支持字节范围请求且文件版本可校验时从断点续传，否则从头下载。标签写入、移动文件和曲库扫描会在下载完成后单独显示。
 
+任务按实际容器入库。MP3 和 FLAC 支持写入内嵌标签。M4A 和 OGG 保留原音频，获取到的歌词写入同名 `.lrc` 文件。上游搜索没有匹配时，下载任务沿用提交的曲目信息。目标文件重名时，新音频及其歌词文件名会加上任务 ID。若该名称也已占用，任务会报错并保留已有文件。
+
+Worker 分别领取下载任务、待写标签和移动的任务、待扫描的任务。三类任务各自的并发上限都是 `worker.max_concurrent`。Navidrome 扫描期间，后续曲目仍可写入曲库。
+
 下载任务保存在 SQLite 中，超过 50 条的历史记录也可按页查看。管理台每页显示 20 条，同一浏览器会记住上次打开的页面、任务状态筛选和页码。切换筛选会从第一页开始，删除记录导致原页消失时会回到最后一个有效页。
 
 「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
@@ -95,7 +100,8 @@ go mod tidy
 # 3. 准备目录
 mkdir -p /work/tmp /work/data /path/to/navidrome/music
 
-# 4. 运行 API 服务
+# 4. 配置私有密钥并运行 API 服务
+export API_KEY="$(openssl rand -hex 32)"
 go run cmd/api/main.go
 
 # 5. 运行 Worker（另开终端）
@@ -161,6 +167,8 @@ X-API-Key: your-api-key
 }
 ```
 
+再次提交相同幂等键时，失败或已取消的任务会被替换，新任务返回新的 `job_id` 并重新排队。已完成的任务需要传入 `"force": true` 才会重新下载。对活动任务（含已暂停）重复提交会返回原任务的 `job_id`、`status` 和 `"existing": true`。
+
 ### 查询任务状态
 
 ```bash
@@ -174,11 +182,19 @@ X-API-Key: your-api-key
 
 使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。
 
+调用 `POST /v1/jobs/{job_id}/cancel` 可取消进行中或已暂停的任务。调用 `DELETE /v1/jobs/{job_id}` 可删除任务记录。
+
+### 元数据候选任务
+
+Echoes 直接向 GDStudio 查询候选。使用异步接口的客户端可通过 `POST /v1/metadata/candidates/jobs` 提交任务，并通过 `GET /v1/metadata/candidates/jobs/{id}` 查询结果。API 将任务写入 SQLite，Worker 领取并执行。只运行 API 时，新任务会保持排队，启动 Worker 后继续处理。
+
 ### 健康检查
 
 ```bash
 GET /healthz
 ```
+
+`uptime` 为 API 已运行的秒数。请求日志和 panic 堆栈使用 `logging.format` 与 `logging.output` 指定的格式和输出位置。
 
 ## 配置说明
 
@@ -200,6 +216,9 @@ navidrome:
 storage:
   work_dir: /work/tmp
   music_dir: /music/library  # Docker 中会被 NAVIDROME_MUSIC_DIR 覆盖
+  libraries:
+    - id: classical
+      music_dir: /music/classical
   path_template: "{artist}/{album}/{trackNo:02d} - {title}.{ext}"
 
 worker:
@@ -207,7 +226,17 @@ worker:
   download_timeout: 600s
 ```
 
+Echoes 音乐库设置中的 `Library ID` 默认为 `default`，使用 `storage.music_dir`。其他 ID 由 `storage.libraries` 映射到独立音乐目录，区分大小写。下载文件、读取候选元数据和写回标签都使用所选库目录。元数据请求的 `song.path` 可以是相对该库的路径，也可以是该目录下的绝对路径。
+
+升级时，已使用自定义 Library ID 的部署需要先为每个 ID 填写原文件所在目录；已有文件不会自动迁移。Docker 部署需将自定义配置挂载到 `/app/configs/config.yaml`，并把各音乐目录挂载到配置指定的容器内路径，使 API 和 worker 都能访问。重启服务后生效。未配置的 ID 会在提交时返回 HTTP 400。
+
 ## 环境变量
+
+所有 `/v1` 请求都通过 `X-API-Key` 请求头提交私有密钥。音频与封面下载使用 `security.allowed_download_hosts` 列出的公网域名。音源使用新的 CDN 时，可将其域名加入该列表，或用逗号分隔的 `ALLOWED_DOWNLOAD_HOSTS` 替换整个列表。配置支持完整主机名和 `*.example.com` 形式的子域名规则。
+
+直接启动 API 和 Worker 时可以只用环境变量。找到 `configs/config.yaml` 或 `./config.yaml` 时，环境变量会覆盖对应的文件配置。Navidrome 支持密码或成对提供的 Subsonic Token 和 Salt，部署中同时指定两种方式时优先使用 Token。管理台显式保存密码后将改用该密码。
+
+扫描等待时间由 `worker.scan_timeout` 或 `SCAN_TIMEOUT` 控制，默认 5 分钟。旧配置仅设置 `navidrome.scan_timeout` 时会沿用该值。开启限流后，服务按直接连接的客户端 IP 统计 `/v1` 请求，超额请求返回 HTTP 429 和 `Retry-After`。
 
 ```bash
 # 数据库
@@ -221,11 +250,16 @@ NAVIDROME_BASE_URL=http://navidrome:4533
 NAVIDROME_MUSIC_DIR=/path/to/navidrome/music
 NAVIDROME_USER=admin
 NAVIDROME_TOKEN=your-token
+NAVIDROME_SALT=your-salt
 
 # Worker 配置
 MAX_CONCURRENT_JOBS=3
 JOB_POLL_INTERVAL=2s
 DOWNLOAD_TIMEOUT=600s
+SCAN_TIMEOUT=300s
+WORK_DIR=/work/tmp
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_REQUESTS_PER_MINUTE=60
 LOG_LEVEL=info
 ```
 

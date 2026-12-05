@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
@@ -19,10 +20,11 @@ import (
 
 // JobHandler 任务处理器
 type JobHandler struct {
-	cfg     *config.Config
-	repo    *repository.JobRepository
-	logger  *zap.Logger
-	version string
+	cfg       *config.Config
+	repo      *repository.JobRepository
+	logger    *zap.Logger
+	version   string
+	startedAt time.Time
 }
 
 // NewJobHandler 创建处理器
@@ -31,12 +33,14 @@ func NewJobHandler(
 	repo *repository.JobRepository,
 	logger *zap.Logger,
 	version string,
+	startedAt time.Time,
 ) *JobHandler {
 	return &JobHandler{
-		cfg:     cfg,
-		repo:    repo,
-		logger:  logger,
-		version: version,
+		cfg:       cfg,
+		repo:      repo,
+		logger:    logger,
+		version:   version,
+		startedAt: startedAt,
 	}
 }
 
@@ -62,9 +66,10 @@ type CreateJobRequest struct {
 
 // CreateJobResponse 创建任务响应
 type CreateJobResponse struct {
-	JobID   string `json:"job_id"`
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
+	JobID    string `json:"job_id"`
+	Status   string `json:"status"`
+	Existing bool   `json:"existing"`
+	Message  string `json:"message,omitempty"`
 }
 
 // Create 创建任务
@@ -76,6 +81,15 @@ func (h *JobHandler) Create(c *gin.Context) {
 	}
 
 	// 默认值
+	req.LibraryID = strings.TrimSpace(req.LibraryID)
+	if req.LibraryID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "library_id is required"})
+		return
+	}
+	if _, err := h.cfg.Storage.LibraryDir(req.LibraryID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if req.Quality == "" {
 		req.Quality = "best"
 	}
@@ -86,48 +100,8 @@ func (h *JobHandler) Create(c *gin.Context) {
 		idempotencyKey = fmt.Sprintf("%s:%s:%s", req.Source, req.TrackID, req.LibraryID)
 	}
 
-	// 检查是否已存在
-	existing, err := h.repo.FindByIdempotencyKey(idempotencyKey)
-	if err != nil {
-		h.logger.Error("failed to check idempotency", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
-		return
-	}
-
-	if existing != nil {
-		// 支持 force 参数：允许重新下载已完成/已取消/失败的任务
-		canForce := existing.Status == model.JobStatusDone ||
-			existing.Status == model.JobStatusCancelled ||
-			existing.Status == model.JobStatusFailed
-		if req.Force && canForce {
-			h.logger.Info("force re-download, removing old job",
-				zap.String("old_job_id", existing.ID),
-				zap.String("old_status", existing.Status))
-			if err := h.repo.Delete(existing.ID); err != nil {
-				h.logger.Error("failed to delete old job", zap.Error(err))
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to remove old job"})
-				return
-			}
-			h.removeDownloadParts(existing.ID)
-			// 继续创建新任务
-		} else {
-			h.logger.Info("job already exists", zap.String("job_id", existing.ID))
-			if err := h.repo.Touch(existing.ID); err != nil {
-				h.logger.Warn("failed to touch existing job",
-					zap.String("job_id", existing.ID),
-					zap.Error(err))
-			}
-			c.JSON(http.StatusOK, CreateJobResponse{
-				JobID:   existing.ID,
-				Status:  existing.Status,
-				Message: "job already exists",
-			})
-			return
-		}
-	}
-
 	// 创建新任务
-	job := &model.Job{
+	candidate := model.Job{
 		ID:             uuid.New().String(),
 		IdempotencyKey: idempotencyKey,
 		Source:         req.Source,
@@ -146,12 +120,25 @@ func (h *JobHandler) Create(c *gin.Context) {
 		UpdatedAt:      time.Now(),
 	}
 
-	if err := h.repo.Create(job); err != nil {
+	job, replacedID, err := h.repo.CreateOrReuse(candidate, req.Force)
+	if err != nil {
 		h.logger.Error("failed to create job", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create job"})
 		return
 	}
 
+	if replacedID != "" {
+		h.removeDownloadParts(replacedID)
+	}
+	if job.ID != candidate.ID {
+		c.JSON(http.StatusOK, CreateJobResponse{
+			JobID:    job.ID,
+			Status:   job.Status,
+			Existing: true,
+			Message:  "job already exists",
+		})
+		return
+	}
 	h.logger.Info("job created and queued",
 		zap.String("job_id", job.ID),
 		zap.String("source", job.Source),
@@ -345,7 +332,7 @@ func (h *JobHandler) Health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "healthy",
 		"version": h.version,
-		"uptime":  time.Since(time.Now()).Seconds(),
+		"uptime":  time.Since(h.startedAt).Seconds(),
 		"components": gin.H{
 			"database": "healthy",
 			"queue":    "embedded",

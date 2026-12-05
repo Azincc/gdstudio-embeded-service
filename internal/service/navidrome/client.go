@@ -27,9 +27,11 @@ func NewClient(cfg *config.NavidromeConfig, logger *zap.Logger) *Client {
 		SetTimeout(30*time.Second).
 		SetHeader("User-Agent", "echo-embed/1.0")
 
-	// 生成 token 和 salt
-	salt := generateSalt()
-	token := generateToken(cfg.Password, salt)
+	token, salt := cfg.Token, cfg.Salt
+	if token == "" {
+		salt = generateSalt()
+		token = generateToken(cfg.Password, salt)
+	}
 
 	return &Client{
 		cfg:    cfg,
@@ -164,6 +166,10 @@ func (c *Client) WaitForScanContext(ctx context.Context, timeout time.Duration) 
 
 // Ping 测试连接
 func (c *Client) Ping() error {
+	return c.PingContext(context.Background())
+}
+
+func (c *Client) PingContext(ctx context.Context) error {
 	c.logger.Debug("pinging navidrome")
 
 	var result struct {
@@ -174,6 +180,7 @@ func (c *Client) Ping() error {
 	}
 
 	resp, err := c.client.R().
+		SetContext(ctx).
 		SetQueryParams(c.authParams()).
 		SetResult(&result).
 		Get(c.cfg.BaseURL + "/rest/ping")

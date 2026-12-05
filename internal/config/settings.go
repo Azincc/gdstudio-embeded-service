@@ -82,11 +82,12 @@ func (s *SettingsStore) read(db *gorm.DB) (Config, error) {
 	if err := row.SettingsPatch.apply(&cfg); err != nil {
 		return Config{}, err
 	}
-	// An inherited password follows its deployment origin, even if that origin
+	// Inherited credentials follow their deployment origin, even if that origin
 	// changes after a previously saved same-origin path override.
-	if row.NavidromeBaseURL != nil && row.NavidromePassword == nil && cfg.Navidrome.Password != "" &&
+	if row.NavidromeBaseURL != nil && row.NavidromePassword == nil &&
 		!sameOrigin(s.base.Navidrome.BaseURL, cfg.Navidrome.BaseURL) {
 		cfg.Navidrome.Password = ""
+		cfg.Navidrome.Token, cfg.Navidrome.Salt = "", ""
 	}
 	return cfg, nil
 }
@@ -114,9 +115,9 @@ func (s *SettingsStore) Update(ctx context.Context, patch SettingsPatch) (Settin
 		if err := patch.apply(&cfg); err != nil {
 			return err
 		}
-		if patch.NavidromeBaseURL != nil && patch.NavidromePassword == nil && previous.Password != "" &&
+		if patch.NavidromeBaseURL != nil && patch.NavidromePassword == nil && (previous.Password != "" || previous.Token != "") &&
 			!sameOrigin(previous.BaseURL, cfg.Navidrome.BaseURL) {
-			return fmt.Errorf("%w：变更 Navidrome 服务器时，请重新输入密码或明确清除密码", ErrInvalidSettings)
+			return fmt.Errorf("%w：变更 Navidrome 服务器时，请输入新密码或清除当前凭据", ErrInvalidSettings)
 		}
 		if err := tx.Model(&settingsRow{ID: 1}).Updates(patch).Error; err != nil {
 			return err
@@ -135,7 +136,7 @@ func (s *SettingsStore) view(cfg Config) SettingsView {
 		GDBaseURL:            publicBaseURL(cfg.GDStudio.BaseURL),
 		NavidromeBaseURL:     publicBaseURL(cfg.Navidrome.BaseURL),
 		NavidromeUsername:    cfg.Navidrome.Username,
-		NavidromePasswordSet: cfg.Navidrome.Password != "",
+		NavidromePasswordSet: cfg.Navidrome.Password != "" || cfg.Navidrome.Token != "",
 		MusicDir:             cfg.Storage.MusicDir,
 		MaxConcurrent:        cfg.Worker.MaxConcurrent,
 		PollInterval:         cfg.Worker.PollInterval.String(),
@@ -170,6 +171,7 @@ func (p SettingsPatch) apply(cfg *Config) error {
 	}
 	if p.NavidromePassword != nil {
 		cfg.Navidrome.Password = *p.NavidromePassword
+		cfg.Navidrome.Token, cfg.Navidrome.Salt = "", ""
 	}
 	if p.MusicDir != nil {
 		dir := strings.TrimSpace(*p.MusicDir)

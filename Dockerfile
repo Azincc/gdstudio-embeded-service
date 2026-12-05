@@ -68,8 +68,6 @@ echo "Starting GDStudio Embed Service..."
 api_pid=$!
 echo "API started with PID $api_pid"
 
-sleep 2
-
 ./worker &
 worker_pid=$!
 echo "Worker started with PID $worker_pid"

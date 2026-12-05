@@ -122,6 +122,8 @@ input:disabled { opacity: .65; }
 .job-metrics dt { font-size: .76rem; color: var(--muted); }
 .job-metrics dd { font: .83rem/1.6 var(--mono); margin: 0; }
 .job-action { min-width: 60px; min-height: 40px; padding: 8px 14px; font-size: .85rem; }
+.job-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.job-action[data-action="delete"] { color: var(--error); }
 .job-error { color: var(--error); font-size: .85rem; margin-top: 9px; overflow-wrap: anywhere; }
 .jobs-message:not(:empty) { padding: 20px 0; border-top: 1px solid var(--divider); }
 @media (max-width: 760px) {
@@ -137,7 +139,7 @@ input:disabled { opacity: .65; }
 }
 @media (max-width: 520px) {
   .job-metrics { display: grid; grid-template-columns: repeat(2, minmax(64px, 1fr)); gap: 5px 16px; }
-  .job-bottom { align-items: end; }
+  .job-bottom { flex-direction: column; align-items: stretch; }
   .new-job-fields { grid-template-columns: 1fr; }
   .config-section { padding: 20px 0; }
   .config-section legend { float: none; padding: 0; width: 100%; transform: translateY(10px); }

@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	id3v2 "github.com/bogem/id3v2/v2"
+	"github.com/gabriel-vasile/mimetype"
 	"go.uber.org/zap"
 )
 
@@ -26,55 +30,39 @@ func (t *Tagger) WriteMP3TagsWithID3v2(filePath string, metadata *model.TrackMet
 	// 设置 ID3v2 版本为 v2.4
 	tag.SetVersion(4)
 
-	// 写入基础标签
-	tag.SetTitle(metadata.Title)
-	tag.SetAlbum(metadata.Album)
+	setText := func(id, value string) {
+		tag.DeleteFrames(id)
+		if value = strings.TrimSpace(value); value != "" {
+			tag.AddTextFrame(id, tag.DefaultEncoding(), value)
+		}
+	}
+	number := func(n int) string {
+		if n > 0 {
+			return strconv.Itoa(n)
+		}
+		return ""
+	}
+	setText("TIT2", metadata.Title)
+	setText("TALB", metadata.Album)
+	setText("TPE1", encodeID3v24MultiValueText(metadata.Artist))
+	setText("TPE2", encodeID3v24MultiValueText(metadata.AlbumArtist))
+	setText("TRCK", number(metadata.TrackNumber))
+	setText("TPOS", number(metadata.DiscNumber))
+	// ID3v2.4 stores recording dates in TDRC, replacing these ID3v2.3 frames.
+	for _, id := range []string{"TYER", "TDAT", "TIME", "TRDA"} {
+		tag.DeleteFrames(id)
+	}
+	date := strings.TrimSpace(metadata.Date)
+	if date == "" {
+		date = number(metadata.Year)
+	}
+	setText("TDRC", date)
+	setText("TCON", metadata.Genre)
+	setText("TCOM", metadata.Composer)
+	setText("TPUB", metadata.Label)
 
-	artistFrameID := tag.CommonID("Artist")
-	tag.DeleteFrames(artistFrameID)
-	tag.AddTextFrame(artistFrameID, tag.DefaultEncoding(), encodeID3v24MultiValueText(metadata.Artist))
-
-	// 写入 Album Artist (TPE2)
-	albumArtistFrameID := tag.CommonID("Band/Orchestra/Accompaniment")
-	tag.DeleteFrames(albumArtistFrameID)
-	if metadata.AlbumArtist != "" {
-		tag.AddTextFrame(albumArtistFrameID,
-			tag.DefaultEncoding(), encodeID3v24MultiValueText(metadata.AlbumArtist))
-	}
-
-	if metadata.TrackNumber > 0 {
-		tag.AddTextFrame(tag.CommonID("Track number/Position in set"),
-			tag.DefaultEncoding(),
-			fmt.Sprintf("%d", metadata.TrackNumber))
-	}
-
-	if metadata.DiscNumber > 0 {
-		tag.AddTextFrame(tag.CommonID("Part of a set"),
-			tag.DefaultEncoding(),
-			fmt.Sprintf("%d", metadata.DiscNumber))
-	}
-
-	if metadata.Year > 0 {
-		tag.SetYear(fmt.Sprintf("%d", metadata.Year))
-	}
-	if metadata.Date != "" {
-		tag.AddTextFrame(tag.CommonID("Recording time"),
-			tag.DefaultEncoding(), metadata.Date)
-	}
-	if metadata.Genre != "" {
-		tag.AddTextFrame(tag.CommonID("Content type"),
-			tag.DefaultEncoding(), metadata.Genre)
-	}
-	if metadata.Composer != "" {
-		tag.AddTextFrame(tag.CommonID("Composer"),
-			tag.DefaultEncoding(), metadata.Composer)
-	}
-	if metadata.Label != "" {
-		tag.AddTextFrame(tag.CommonID("Publisher"),
-			tag.DefaultEncoding(), metadata.Label)
-	}
+	tag.DeleteFrames("COMM")
 	if metadata.Comment != "" {
-		tag.DeleteFrames(tag.CommonID("Comments"))
 		tag.AddCommentFrame(id3v2.CommentFrame{
 			Encoding:    id3v2.EncodingUTF8,
 			Language:    "eng",
@@ -83,24 +71,33 @@ func (t *Tagger) WriteMP3TagsWithID3v2(filePath string, metadata *model.TrackMet
 		})
 	}
 
-	addUserTextFrame := func(description, value string) {
-		if value == "" {
-			return
+	// Only the translation belongs to this writer. Other TXXX frames may carry
+	// ReplayGain values, MusicBrainz identifiers or other library metadata.
+	userText := slices.Clone(tag.GetFrames("TXXX"))
+	tag.DeleteFrames("TXXX")
+	for _, frame := range userText {
+		if f, ok := frame.(id3v2.UserDefinedTextFrame); !ok || !strings.EqualFold(f.Description, "Lyrics Translation") {
+			tag.AddFrame("TXXX", frame)
 		}
+	}
+	if metadata.Translation != "" {
 		tag.AddUserDefinedTextFrame(id3v2.UserDefinedTextFrame{
 			Encoding:    id3v2.EncodingUTF8,
-			Description: description,
-			Value:       value,
+			Description: "Lyrics Translation",
+			Value:       metadata.Translation,
 		})
 	}
-	addUserTextFrame("Lyrics Translation", metadata.Translation)
 
 	// 写入封面
 	if len(metadata.CoverData) > 0 {
+		mimeType := mimetype.Detect(metadata.CoverData).String()
+		if !strings.HasPrefix(mimeType, "image/") {
+			return fmt.Errorf("invalid cover image: detected %s", mimeType)
+		}
 		tag.DeleteFrames(tag.CommonID("Attached picture"))
 		pic := id3v2.PictureFrame{
 			Encoding:    id3v2.EncodingUTF8,
-			MimeType:    "image/jpeg",
+			MimeType:    mimeType,
 			PictureType: id3v2.PTFrontCover,
 			Description: "Cover",
 			Picture:     metadata.CoverData,
@@ -110,8 +107,8 @@ func (t *Tagger) WriteMP3TagsWithID3v2(filePath string, metadata *model.TrackMet
 	}
 
 	// 写入歌词
-	if metadata.Lyrics != "" {
-		tag.DeleteFrames(tag.CommonID("Unsynchronised lyrics/text transcription"))
+	tag.DeleteFrames("USLT")
+	if strings.TrimSpace(metadata.Lyrics) != "" {
 		lyricFrame := id3v2.UnsynchronisedLyricsFrame{
 			Encoding:          id3v2.EncodingUTF8,
 			Language:          "eng",

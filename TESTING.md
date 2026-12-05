@@ -24,6 +24,12 @@ LOG_LEVEL=debug
 
 ## 基本流程
 
+在启动 API 和调用 curl 的终端里导出同一私有密钥（在 .env 的 API_KEY 中填入 openssl rand -hex 32 生成的值）。
+
+~~~bash
+export API_KEY="$(sed -n 's/^API_KEY=//p' .env)"
+~~~
+
 ### 1. 启动 API
 
 ```bash
@@ -63,7 +69,7 @@ curl http://localhost:8080/healthz
 ```bash
 curl -X POST http://localhost:8080/v1/jobs \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: dev-api-key-please-change-in-production" \
+  -H "X-API-Key: $API_KEY" \
   -d '{
     "source": "netease",
     "track_id": "5084198",
@@ -86,7 +92,7 @@ curl -X POST http://localhost:8080/v1/jobs \
 
 ```bash
 curl http://localhost:8080/v1/jobs/<job_id> \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 正常状态流转：
@@ -103,7 +109,7 @@ curl http://localhost:8080/v1/jobs/<job_id> \
 
 ```bash
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ### 7. 验证输出文件
@@ -126,7 +132,7 @@ find /music/library -maxdepth 3 -type f
 
 ```bash
 curl -X POST http://localhost:8080/v1/jobs/<job_id>/retry \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 预期返回 `status: queued`。
@@ -144,7 +150,7 @@ curl -X POST http://localhost:8080/v1/jobs/<job_id>/retry \
 
 ```bash
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 以及 Worker 日志：

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -45,7 +47,17 @@ func main() {
 	}
 	defer logger.Sync()
 
-	log := logger.Get()
+	if err := run(cfg, logger.Get()); err != nil {
+		logger.Error("API stopped", zap.Error(err))
+		logger.Sync()
+		os.Exit(1)
+	}
+}
+
+func run(cfg *config.Config, log *zap.Logger) error {
+	startedAt := time.Now()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	log.Info("starting embed-service API",
 		zap.String("version", Version),
 		zap.String("commit", CommitSHA),
@@ -54,18 +66,15 @@ func main() {
 		zap.String("mode", cfg.Server.Mode))
 
 	// 初始化数据库
-	db, err := database.Open(cfg)
+	db, err := database.Open(ctx, cfg)
 	if err != nil {
-		log.Fatal("failed to init database", zap.Error(err))
+		return err
 	}
+	defer database.Close(db, log)
 
-	// 运行迁移
-	if err := repository.InitDB(db); err != nil {
-		log.Fatal("failed to migrate database", zap.Error(err))
-	}
 	settingsStore, err := config.LoadSettings(db, cfg)
 	if err != nil {
-		log.Fatal("failed to load management settings", zap.Error(err))
+		return fmt.Errorf("load management settings: %w", err)
 	}
 
 	// 初始化仓库
@@ -73,12 +82,13 @@ func main() {
 	metadataJobRepo := repository.NewMetadataJobRepository(db)
 	metadataCandidatesJobRepo := repository.NewMetadataCandidatesJobRepository(db)
 
-	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version)
+	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version, cfg.Security.AllowedDownloadHosts...)
 	metadataResolver := metadata.NewResolver(cfg, gdClient, log)
 
 	// 初始化 Handler
-	jobHandler := handlers.NewJobHandler(cfg, jobRepo, log, Version)
+	jobHandler := handlers.NewJobHandler(cfg, jobRepo, log, Version, startedAt)
 	metadataHandler := handlers.NewMetadataHandler(
+		cfg.Storage,
 		metadataResolver,
 		metadataJobRepo,
 		metadataCandidatesJobRepo,
@@ -88,21 +98,14 @@ func main() {
 	// 设置路由
 	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore))
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	candidatesDone := make(chan struct{})
-	go func() {
-		defer close(candidatesDone)
-		metadataHandler.RunCandidates(ctx, cfg.Worker.MaxConcurrent, cfg.Worker.PollInterval)
-	}()
-
 	// 启动服务器
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
 	log.Info("server listening", zap.String("addr", addr))
 	server := &http.Server{
 		Addr:              addr,
 		Handler:           router,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ErrorLog:          zap.NewStdLog(log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serverErr := make(chan error, 1)
@@ -113,7 +116,7 @@ func main() {
 	select {
 	case err := <-serverErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal("failed to start server", zap.Error(err))
+			return fmt.Errorf("listen: %w", err)
 		}
 	case <-ctx.Done():
 	}
@@ -122,8 +125,8 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Warn("server shutdown failed", zap.Error(err))
+		server.Close()
+		return fmt.Errorf("server shutdown: %w", err)
 	}
-	stop()
-	<-candidatesDone
+	return nil
 }

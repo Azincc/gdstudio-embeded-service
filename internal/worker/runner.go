@@ -24,7 +24,7 @@ type runnerRepository interface {
 type runnerTask interface {
 	DownloadTimeout() time.Duration
 	ProcessDownloadPayload(ctx context.Context, payload *DownloadPayload) error
-	ProcessPostProcessPayload(ctx context.Context, payload *DownloadPayload) error
+	processPostProcess(ctx context.Context, payload *DownloadPayload, handoffScan bool) error
 }
 
 // Runner 基于 SQLite jobs 表轮询任务。
@@ -66,17 +66,20 @@ func NewRunner(
 func (r *Runner) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for i := 0; i < r.concurrency; i++ {
-		wg.Add(1)
+		wg.Add(3)
 		go func(slot int) {
 			defer wg.Done()
 			r.loop(ctx, slot+1)
 		}(i)
+		go func(slot int) {
+			defer wg.Done()
+			r.postProcessLoop(ctx, slot+1, []string{model.JobStatusTagging, model.JobStatusMoving})
+		}(i)
+		go func(slot int) {
+			defer wg.Done()
+			r.postProcessLoop(ctx, slot+1, []string{model.JobStatusScanning})
+		}(i)
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		r.postProcessLoop(ctx)
-	}()
 
 	<-ctx.Done()
 	wg.Wait()
@@ -140,14 +143,9 @@ func (r *Runner) loop(ctx context.Context, slot int) {
 	}
 }
 
-func (r *Runner) postProcessLoop(ctx context.Context) {
-	log := r.logger.With(zap.String("pipeline", "postprocess"))
-	owner := r.ownerPrefix + "-postprocess"
-	statuses := []string{
-		model.JobStatusTagging,
-		model.JobStatusMoving,
-		model.JobStatusScanning,
-	}
+func (r *Runner) postProcessLoop(ctx context.Context, slot int, statuses []string) {
+	log := r.logger.With(zap.String("pipeline", statuses[0]), zap.Int("slot", slot))
+	owner := r.ownerPrefix + "-" + statuses[0] + "-" + strconv.Itoa(slot)
 
 	for {
 		select {
@@ -185,7 +183,7 @@ func (r *Runner) postProcessLoop(ctx context.Context) {
 			zap.String("status", job.Status))
 
 		if err := r.runLeased(ctx, job.ID, owner, func(taskCtx context.Context) error {
-			return r.task.ProcessPostProcessPayload(taskCtx, payload)
+			return r.task.processPostProcess(taskCtx, payload, true)
 		}); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, repository.ErrJobCancelled) {
 				log.Info("post-process cancelled", zap.String("job_id", job.ID))

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
@@ -29,14 +29,15 @@ const (
 
 // DownloadPayload 下载任务载荷
 type DownloadPayload struct {
-	JobID      string `json:"job_id"`
-	Source     string `json:"source"`
-	TrackID    string `json:"track_id"`
-	PicID      string `json:"pic_id,omitempty"`
-	LyricID    string `json:"lyric_id,omitempty"`
-	LibraryID  string `json:"library_id"`
-	Quality    string `json:"quality"`
-	LeaseOwner string `json:"-"`
+	JobID         string `json:"job_id"`
+	Source        string `json:"source"`
+	TrackID       string `json:"track_id"`
+	PicID         string `json:"pic_id,omitempty"`
+	LyricID       string `json:"lyric_id,omitempty"`
+	LibraryID     string `json:"library_id"`
+	Quality       string `json:"quality"`
+	LeaseOwner    string `json:"-"`
+	resolvedAudio *gdstudio.URLResult
 }
 
 // DownloadTask 下载任务处理器
@@ -152,6 +153,10 @@ func (t *DownloadTask) ProcessDownloadPayload(ctx context.Context, payload *Down
 
 // ProcessPostProcessPayload 处理打标签、移动和扫描阶段。
 func (t *DownloadTask) ProcessPostProcessPayload(ctx context.Context, payload *DownloadPayload) error {
+	return t.processPostProcess(ctx, payload, false)
+}
+
+func (t *DownloadTask) processPostProcess(ctx context.Context, payload *DownloadPayload, handoffScan bool) error {
 	t.logger.Info("processing post-download stages", zap.String("job_id", payload.JobID))
 
 	job, err := t.repo.FindByID(payload.JobID)
@@ -172,6 +177,11 @@ func (t *DownloadTask) ProcessPostProcessPayload(ctx context.Context, payload *D
 			return fmt.Errorf("failed to update status to %s: %w", stage.name, err)
 		}
 
+		// Release the file worker after publishing. A scan worker can claim this
+		// durable status after runLeased releases the lease, or after it expires.
+		if handoffScan && stage.name == model.JobStatusScanning && job.Status != model.JobStatusScanning {
+			return nil
+		}
 		if err := stage.fn(ctx, payload); err != nil {
 			t.logger.Error("stage failed",
 				zap.String("stage", stage.name),
@@ -313,8 +323,9 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 	// GD reports an estimate in KB. The transfer records byte counts from HTTP.
 	job.Bitrate = urlResult.Bitrate
 
-	// 存储 URL 到临时字段（可以扩展 model 或使用 message 字段）
-	job.Message = urlResult.URL
+	// Downloads always resolve a fresh link when reclaimed, including after a restart.
+	payload.resolvedAudio = urlResult
+	job.Message = ""
 
 	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
 		return fmt.Errorf("failed to update job: %w", err)
@@ -332,10 +343,10 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 		return fmt.Errorf("failed to find job: %w", err)
 	}
 
-	downloadURL := job.Message // 从上一阶段获取
-	if downloadURL == "" {
+	if payload.resolvedAudio == nil || payload.resolvedAudio.URL == "" {
 		return fmt.Errorf("download url not found")
 	}
+	downloadURL := payload.resolvedAudio.URL
 
 	// 创建临时目录
 	workDir := filepath.Join(t.cfg.Storage.WorkDir, job.ID)
@@ -343,16 +354,10 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 		return fmt.Errorf("failed to create work dir: %w", err)
 	}
 
-	// 确定文件扩展名（简化：从 URL 推断）
-	ext := ".mp3"
-	if strings.Contains(downloadURL, ".flac") {
-		ext = ".flac"
-	}
-
-	tempFilePath := filepath.Join(workDir, "audio"+ext)
+	tempFilePath := filepath.Join(workDir, "audio."+payload.resolvedAudio.Extension)
 
 	// 下载文件
-	size, err := downloadAudio(ctx, downloadURL, tempFilePath, func(done, total, speed int64) error {
+	size, err := downloadAudio(ctx, t.gdClient.DownloadClient(), downloadURL, tempFilePath, func(done, total, speed int64) error {
 		percent := 0
 		if total > 0 {
 			percent = min(100, int(float64(done)/float64(total)*100))
@@ -370,7 +375,6 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 		return fmt.Errorf("failed to download file: %w", err)
 	}
 
-	// 更新文件路径
 	job.FilePath = tempFilePath
 	job.FileSize = size
 
@@ -398,124 +402,92 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 		return fmt.Errorf("failed to find job: %w", err)
 	}
 
-	coverID := payload.PicID
-	if coverID == "" {
-		coverID = payload.TrackID
+	// Jobs downloaded by older workers may have an MP3 suffix on a different
+	// container. Record its corrected path before any tag writer opens it.
+	actualPath, err := identifyStagedAudio(ctx, job.FilePath)
+	if err != nil {
+		return err
 	}
-	lyricID := payload.LyricID
-	if lyricID == "" {
-		lyricID = payload.TrackID
+	if actualPath != job.FilePath {
+		original := job.FilePath
+		job.FilePath = actualPath
+		if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
+			return err
+		}
+		if err := os.Remove(original); err != nil {
+			t.logger.Warn("failed to remove superseded download", zap.Error(err))
+		}
 	}
+
+	coverID := firstNonEmptyString(payload.PicID, payload.TrackID)
+	lyricID := firstNonEmptyString(payload.LyricID, payload.TrackID)
 
 	var coverURL string
 	var coverData []byte
 
+	// Upstream tags and artwork are optional. Keep time for writing the file when
+	// enrichment times out, and preserve the caller's cancellation separately.
+	enrichCtx, stopEnrichment := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
+	defer stopEnrichment()
 	var gdMeta *gdstudio.MetadataResult
-	metadataStartedAt := time.Now()
-	metadataAttempts := 0
-	t.logger.Info("gdmusic track metadata lookup started",
-		zap.String("job_id", payload.JobID),
-		zap.String("source", payload.Source),
-		zap.String("track_id", payload.TrackID),
-		zap.Duration("retry_window", gdstudio.MetadataRetryMaxElapsed))
-	err = gdstudio.RetryMetadata(
-		ctx,
-		func(metadataCtx context.Context) error {
-			metadataAttempts++
-			attemptStartedAt := time.Now()
-			resolved, lookupErr := t.gdClient.ResolveMetadataContext(
-				metadataCtx,
-				payload.Source,
-				payload.TrackID,
-				job.Title,
-				job.Artist,
-			)
-			if lookupErr != nil {
-				t.logger.Warn("gdmusic track metadata attempt failed",
-					zap.String("job_id", payload.JobID),
-					zap.String("source", payload.Source),
-					zap.String("track_id", payload.TrackID),
-					zap.Int("attempt", metadataAttempts),
-					zap.Duration("attempt_duration", time.Since(attemptStartedAt)),
-					zap.Error(lookupErr))
-				return lookupErr
+	lookup := func(lookupCtx context.Context) error {
+		var err error
+		gdMeta, err = t.gdClient.ResolveMetadataContext(lookupCtx, payload.Source, payload.TrackID, job.Title, job.Artist)
+		return err
+	}
+	var lookupErr error
+	if strings.TrimSpace(job.Title) == "" {
+		lookupErr = gdstudio.RetryMetadata(enrichCtx, lookup)
+	} else {
+		lookupErr = lookup(enrichCtx)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if lookupErr != nil {
+		t.logger.Warn("using submitted track metadata", zap.String("job_id", job.ID), zap.Error(lookupErr))
+	} else if gdMeta != nil {
+		applyGDMetadata(job, gdMeta)
+		coverID = firstNonEmptyString(gdMeta.PicID, coverID)
+		lyricID = firstNonEmptyString(gdMeta.LyricID, lyricID)
+	}
+	if job.Title == "" {
+		job.Title = payload.TrackID
+	}
+
+	ext := strings.ToLower(filepath.Ext(job.FilePath))
+	writeEmbeddedTags := ext == ".mp3" || ext == ".flac"
+	if writeEmbeddedTags && coverID != "" {
+		var resolvedCoverURL string
+		err := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
+			url, resolveErr := t.gdClient.ResolveCoverContext(enrichCtx, payload.Source, coverID)
+			if resolveErr != nil {
+				return resolveErr
 			}
-			if resolved == nil {
-				emptyErr := fmt.Errorf("gdmusic returned empty metadata")
-				t.logger.Warn("gdmusic track metadata attempt failed",
-					zap.String("job_id", payload.JobID),
-					zap.String("source", payload.Source),
-					zap.String("track_id", payload.TrackID),
-					zap.Int("attempt", metadataAttempts),
-					zap.Duration("attempt_duration", time.Since(attemptStartedAt)),
-					zap.Error(emptyErr))
-				return emptyErr
-			}
-			gdMeta = resolved
+			resolvedCoverURL = url
 			return nil
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("gdmusic metadata lookup failed after retrying for up to %s: %w", gdstudio.MetadataRetryMaxElapsed, err)
-	}
-	t.logger.Info("gdmusic track metadata lookup succeeded",
-		zap.String("job_id", payload.JobID),
-		zap.String("source", payload.Source),
-		zap.String("track_id", payload.TrackID),
-		zap.Int("attempts", metadataAttempts),
-		zap.Duration("elapsed", time.Since(metadataStartedAt)),
-		zap.String("title", gdMeta.Title),
-		zap.String("artist", gdMeta.Artist),
-		zap.String("album", gdMeta.Album))
-
-	applyGDMetadata(job, gdMeta)
-	if gdMeta.PicID != "" {
-		coverID = gdMeta.PicID
-	}
-	if gdMeta.LyricID != "" {
-		lyricID = gdMeta.LyricID
-	}
-
-	if len(coverData) == 0 {
-		resolvedCoverID := coverID
-		if resolvedCoverID == "" && gdMeta != nil {
-			resolvedCoverID = gdMeta.PicID
-		}
-		if resolvedCoverID == "" {
-			resolvedCoverID = payload.TrackID
-		}
-		if resolvedCoverID != "" {
-			var resolvedCoverURL string
-			err := retryWithBackoffContext(ctx, auxMaxRetries, auxRetryBaseWait, func() error {
-				url, resolveErr := t.gdClient.ResolveCoverContext(ctx, payload.Source, resolvedCoverID)
-				if resolveErr != nil {
-					return resolveErr
+		}, isNotFoundError)
+		if err != nil {
+			t.logger.Warn("gdstudio cover resolve failed",
+				zap.String("source", payload.Source),
+				zap.String("pic_id", coverID),
+				zap.Error(err))
+		} else if resolvedCoverURL != "" {
+			coverURL = resolvedCoverURL
+			dlErr := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
+				data, downloadErr := t.gdClient.DownloadCoverContext(enrichCtx, payload.Source, resolvedCoverURL)
+				if downloadErr != nil {
+					return downloadErr
 				}
-				resolvedCoverURL = url
+				coverData = data
 				return nil
-			}, nil)
-			if err != nil {
-				t.logger.Warn("gdstudio cover resolve failed",
+			}, isNotFoundError)
+			if dlErr != nil {
+				t.logger.Warn("gdstudio cover download failed",
 					zap.String("source", payload.Source),
-					zap.String("pic_id", resolvedCoverID),
-					zap.Error(err))
-			} else if resolvedCoverURL != "" {
-				coverURL = resolvedCoverURL
-				dlErr := retryWithBackoffContext(ctx, auxMaxRetries, auxRetryBaseWait, func() error {
-					data, downloadErr := t.gdClient.DownloadCoverContext(ctx, payload.Source, resolvedCoverURL)
-					if downloadErr != nil {
-						return downloadErr
-					}
-					coverData = data
-					return nil
-				}, nil)
-				if dlErr != nil {
-					t.logger.Warn("gdstudio cover download failed",
-						zap.String("source", payload.Source),
-						zap.String("pic_id", resolvedCoverID),
-						zap.String("cover_url", resolvedCoverURL),
-						zap.Error(dlErr))
-				}
+					zap.String("pic_id", coverID),
+					zap.String("cover_url", resolvedCoverURL),
+					zap.Error(dlErr))
 			}
 		}
 	}
@@ -524,14 +496,14 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 	var translation string
 	if lyricID != "" {
 		var lyricResult *gdstudio.LyricResult
-		err := retryWithBackoffContext(ctx, auxMaxRetries, auxRetryBaseWait, func() error {
-			result, e := t.gdClient.ResolveLyricsContext(ctx, payload.Source, lyricID)
+		err := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
+			result, e := t.gdClient.ResolveLyricsContext(enrichCtx, payload.Source, lyricID)
 			if e != nil {
 				return e
 			}
 			lyricResult = result
 			return nil
-		}, nil)
+		}, isNotFoundError)
 		if err != nil {
 			t.logger.Warn("failed to resolve lyrics after retries", zap.Int("max_retries", auxMaxRetries), zap.Error(err))
 		} else if lyricResult != nil {
@@ -572,8 +544,12 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 	}
 
 	// 写入标签
-	if err := t.writeRequiredTags(job.FilePath, metadata); err != nil {
-		return err
+	if writeEmbeddedTags {
+		writeCtx, cancel := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
+		defer cancel()
+		if err := t.writeRequiredTags(writeCtx, job.FilePath, metadata); err != nil {
+			return err
+		}
 	}
 
 	// 写入 .lrc 文件
@@ -586,8 +562,8 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 	return nil
 }
 
-func (t *DownloadTask) writeRequiredTags(filePath string, metadata *model.TrackMetadata) error {
-	if err := t.tagger.WriteTags(filePath, metadata); err != nil {
+func (t *DownloadTask) writeRequiredTags(ctx context.Context, filePath string, metadata *model.TrackMetadata) error {
+	if err := t.tagger.WriteTagsContext(ctx, filePath, metadata); err != nil {
 		return fmt.Errorf("failed to write tags: %w", err)
 	}
 	return nil
@@ -616,84 +592,92 @@ func applyGDMetadata(job *model.Job, metadata *gdstudio.MetadataResult) {
 
 // stageMoving 阶段4：移动到目标目录
 func (t *DownloadTask) stageMoving(ctx context.Context, payload *DownloadPayload) error {
-	t.logger.Info("moving to library", zap.String("job_id", payload.JobID))
-
+	if timeout := t.cfg.Worker.MoveTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	job, err := t.repo.FindByID(payload.JobID)
 	if err != nil {
-		return fmt.Errorf("failed to find job: %w", err)
+		return err
 	}
-
-	// 构建目标路径
-	sourcePath := job.FilePath
-	targetPath := t.buildTargetPath(job)
-	targetDir := filepath.Dir(targetPath)
-
-	// 创建目标目录
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		return fmt.Errorf("failed to create target dir: %w", err)
+	target, err := t.buildTargetPath(job)
+	if err != nil {
+		return err
 	}
-
-	// Worker 可能在文件移动成功、数据库更新前退出。恢复时如果源文件已不存在而
-	// 目标文件存在，则继续补齐 sidecar 和数据库状态，而不是把任务误判为失败。
-	if _, err := os.Stat(sourcePath); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("failed to stat source file: %w", err)
+	source := filepath.Clean(job.FilePath)
+	ext := filepath.Ext(target)
+	alternate := strings.TrimSuffix(target, ext) + " [" + sanitizeFilename(job.ID) + "]" + ext
+	if source == target || source == alternate {
+		// The last worker already committed this final path.
+		if _, err := regularMoveFile(source); err != nil {
+			return err
 		}
-		if _, targetErr := os.Stat(targetPath); targetErr != nil {
-			return fmt.Errorf("source file missing and target file unavailable: %w", targetErr)
+		owned, err := ownsPreparedMove(source, job.ID)
+		if err != nil || !owned {
+			return err
 		}
-		for _, ext := range []string{".lrc", ".nfo"} {
-			if err := t.moveSidecar(sourcePath, targetPath, ext); err != nil {
-				t.logger.Warn("failed to recover sidecar move", zap.String("ext", ext), zap.Error(err))
-			}
-		}
-		job.FilePath = targetPath
-		if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
-			return fmt.Errorf("failed to persist recovered target path: %w", err)
-		}
-		t.logger.Info("recovered previously moved file", zap.String("path", targetPath))
-		return nil
+		return (&libraryMove{readyDir: moveDirectory(source), jobID: job.ID}).releaseStaging()
 	}
-
-	// 移动文件（同分区使用 rename，跨分区使用 copy）
-	if err := os.Rename(sourcePath, targetPath); err != nil {
-		// Fallback: copy then delete
-		if err := t.copyFile(sourcePath, targetPath); err != nil {
-			return fmt.Errorf("failed to copy file: %w", err)
-		}
-		os.Remove(sourcePath)
+	resumeAlternate, err := ownsPreparedMove(alternate, job.ID)
+	if err != nil {
+		return err
 	}
-
-	// 把同名的 sidecar 文件一并移动到目标目录。
-	for _, ext := range []string{".lrc", ".nfo"} {
-		if err := t.moveSidecar(sourcePath, targetPath, ext); err != nil {
-			t.logger.Warn("failed to move sidecar", zap.String("ext", ext), zap.Error(err))
-		}
+	if resumeAlternate {
+		target = alternate
 	}
-
-	// 更新文件路径
-	job.FilePath = targetPath
+	move, err := t.publishLibraryMove(ctx, payload, source, target)
+	if target != alternate && errors.Is(err, os.ErrExist) && (move == nil || move.discardUnpublished()) {
+		target = alternate
+		move, err = t.publishLibraryMove(ctx, payload, source, target)
+	}
+	if err != nil {
+		return fmt.Errorf("publish library files: %w", err)
+	}
+	job.FilePath = target
 	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
-		return fmt.Errorf("failed to update job: %w", err)
+		return err
 	}
-
-	t.logger.Info("file moved", zap.String("path", targetPath))
+	if err := move.cleanup(); err != nil {
+		t.logger.Warn("failed to clean committed move", zap.String("job_id", job.ID), zap.Error(err))
+	}
+	t.logger.Info("file moved", zap.String("path", target))
 	return nil
+}
+
+func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *DownloadPayload, source, target string) (*libraryMove, error) {
+	move, err := newLibraryMove(source, target, payload.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if err := move.prepare(ctx); err != nil {
+		return move, err
+	}
+	// A cancellation or takeover can arrive while a large file is being copied.
+	active, err := t.repo.LeaseActive(payload.JobID, payload.LeaseOwner)
+	if err != nil {
+		return move, err
+	}
+	if !active {
+		return move, repository.ErrLeaseLost
+	}
+	return move, move.publish(ctx)
 }
 
 // stageScanning 阶段5：触发 Navidrome 扫描
 func (t *DownloadTask) stageScanning(ctx context.Context, payload *DownloadPayload) error {
 	t.logger.Info("triggering navidrome scan", zap.String("job_id", payload.JobID))
 
-	// 触发扫描
-	if err := t.naviClient.StartScanContext(ctx); err != nil {
+	scanCtx, cancel := context.WithTimeout(ctx, t.cfg.Worker.ScanTimeout)
+	defer cancel()
+	if err := t.naviClient.StartScanContext(scanCtx); err != nil {
 		t.logger.Warn("failed to start scan", zap.Error(err))
 		// 非致命错误
 		return nil
 	}
 
 	// 等待扫描完成（带超时）
-	if err := t.naviClient.WaitForScanContext(ctx, t.cfg.Worker.ScanTimeout); err != nil {
+	if err := t.naviClient.WaitForScanContext(scanCtx, t.cfg.Worker.ScanTimeout); err != nil {
 		t.logger.Warn("scan wait failed", zap.Error(err))
 		// 非致命错误
 	}
@@ -721,46 +705,8 @@ func (t *DownloadTask) handleContextStop(payload *DownloadPayload, err error) er
 	return err
 }
 
-// copyFile 跨文件系统复制文件
-func (t *DownloadTask) copyFile(src, dst string) error {
-	source, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer source.Close()
-
-	destination, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer destination.Close()
-
-	_, err = io.Copy(destination, source)
-	return err
-}
-
-func (t *DownloadTask) moveSidecar(srcAudioPath, dstAudioPath, ext string) error {
-	srcPath := strings.TrimSuffix(srcAudioPath, filepath.Ext(srcAudioPath)) + ext
-	if _, err := os.Stat(srcPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	dstPath := strings.TrimSuffix(dstAudioPath, filepath.Ext(dstAudioPath)) + ext
-	if err := os.Rename(srcPath, dstPath); err != nil {
-		if err := t.copyFile(srcPath, dstPath); err != nil {
-			return err
-		}
-		return os.Remove(srcPath)
-	}
-
-	return nil
-}
-
 // buildTargetPath 构建目标路径
-func (t *DownloadTask) buildTargetPath(job *model.Job) string {
+func (t *DownloadTask) buildTargetPath(job *model.Job) (string, error) {
 	// 优先使用 AlbumArtist 作为目录名，保证同一专辑的歌曲在同一目录
 	artistDir := firstNonEmptyString(job.AlbumArtist, job.Artist, "Unknown Artist")
 	cleanArtist := sanitizeFilename(artistDir)
@@ -770,12 +716,7 @@ func (t *DownloadTask) buildTargetPath(job *model.Job) string {
 	ext := filepath.Ext(job.FilePath)
 	filename := fmt.Sprintf("%02d - %s%s", job.TrackNumber, cleanTitle, ext)
 
-	return filepath.Join(
-		t.cfg.Storage.MusicDir,
-		cleanArtist,
-		cleanAlbum,
-		filename,
-	)
+	return t.cfg.Storage.LibraryPath(job.LibraryID, filepath.Join(cleanArtist, cleanAlbum, filename))
 }
 
 // getBitrateCandidates 按优先级返回 GD 音质档位，999 和 740 分别为 24-bit 和 16-bit 无损。
@@ -845,13 +786,17 @@ func isNotFoundError(err error) bool {
 
 // sanitizeFilename 清理文件名
 func sanitizeFilename(name string) string {
-	// 移除非法字符
-	invalid := []string{"/", "\\", ":", "*", "?", "\"", "<", ">", "|"}
-	result := name
-	for _, char := range invalid {
-		result = strings.ReplaceAll(result, char, "_")
+	clean := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	clean = strings.TrimRight(strings.TrimSpace(clean), ". ")
+	if clean == "" {
+		return "_"
 	}
-	return strings.TrimSpace(result)
+	return clean
 }
 
 func firstNonEmptyString(values ...string) string {

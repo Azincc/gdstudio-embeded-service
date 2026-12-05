@@ -5,6 +5,7 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/api/handlers"
 	"github.com/azin/gdstudio-embed-service/internal/api/middleware"
 	"github.com/azin/gdstudio-embed-service/internal/config"
+	"github.com/azin/gdstudio-embed-service/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,11 +19,11 @@ func SetupRouter(
 	// 设置 Gin 模式
 	gin.SetMode(cfg.Server.Mode)
 
-	r := gin.Default()
+	r := gin.New()
 
 	// 全局中间件
-	r.Use(middleware.CORS())
-	r.Use(middleware.RequestLogger())
+	log := logger.Get()
+	r.Use(middleware.RequestLogger(log), middleware.Recovery(log), middleware.CORS())
 	adminui.Register(r)
 
 	// 健康检查（无需认证）
@@ -31,9 +32,12 @@ func SetupRouter(
 
 	// API v1 路由组
 	v1 := r.Group("/v1")
+	if cfg.Security.RateLimit.Enabled {
+		v1.Use(middleware.RateLimit(cfg.Security.RateLimit.RequestsPerMinute))
+	}
 	v1.Use(middleware.Auth(&cfg.Security))
 	{
-		settings := v1.Group("/settings", middleware.ManagementToken)
+		settings := v1.Group("/settings")
 		settings.GET("", settingsHandler.Get)
 		settings.PATCH("", settingsHandler.Update)
 

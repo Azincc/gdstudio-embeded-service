@@ -59,14 +59,14 @@
               <div class="field"><label for="navidrome_base_url">服务器地址</label><input id="navidrome_base_url" name="navidrome_base_url" type="url" required spellcheck="false" placeholder="http://navidrome:4533"></div>
               <div class="field"><label for="navidrome_username">用户名</label><input id="navidrome_username" name="navidrome_username" autocomplete="off" spellcheck="false"></div>
               <div class="field"><label for="navidrome_password">密码</label><input id="navidrome_password" name="navidrome_password" type="password" autocomplete="new-password" aria-describedby="password-hint"><p class="hint" id="password-hint"></p>
-                <label class="check-label" id="clear-password-row" hidden><input type="checkbox" id="clear-password">清除已保存的密码</label>
+                <label class="check-label" id="clear-password-row" hidden><input type="checkbox" id="clear-password">清除当前凭据</label>
               </div>
             </div>
           </fieldset>
           <fieldset class="config-section">
             <legend>音乐存储</legend>
             <div class="fields">
-              <div class="field"><label for="music_dir">音乐目录</label><input id="music_dir" name="music_dir" required spellcheck="false" aria-describedby="music-hint"><p class="hint" id="music-hint">使用 Embed 可访问的绝对路径。Docker 部署请填写容器内的挂载路径。</p></div>
+              <div class="field"><label for="music_dir">默认库音乐目录</label><input id="music_dir" name="music_dir" required spellcheck="false" aria-describedby="music-hint"><p class="hint" id="music-hint">填写 default 库在 Embed 服务端的绝对路径。其他音乐库请在部署配置的 storage.libraries 中指定。</p></div>
             </div>
           </fieldset>
           <fieldset class="config-section">
@@ -107,7 +107,11 @@
             <div class="job-progress"><progress aria-label="下载进度" max="100"></progress><span class="job-percent"></span></div>
             <div class="job-bottom">
               <dl class="job-metrics"><div><dt>已下载</dt><dd class="job-completed"></dd></div><div><dt>总大小</dt><dd class="job-total"></dd></div><div><dt>剩余</dt><dd class="job-remaining"></dd></div><div><dt>下载速度</dt><dd class="job-speed"></dd></div></dl>
-              <button type="button" class="secondary job-action" hidden></button>
+              <div class="job-actions">
+                <button type="button" class="secondary job-action" data-role="transition" hidden></button>
+                <button type="button" class="secondary job-action" data-action="cancel" hidden>取消</button>
+                <button type="button" class="secondary job-action" data-action="delete">删除</button>
+              </div>
             </div>
             <p class="job-error" hidden></p>
           </li>

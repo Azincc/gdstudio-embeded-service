@@ -1,9 +1,11 @@
 package tagger
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"go.uber.org/zap"
@@ -23,7 +25,14 @@ func NewTagger(logger *zap.Logger) *Tagger {
 
 // WriteTags 写入标签
 func (t *Tagger) WriteTags(filePath string, metadata *model.TrackMetadata) error {
-	ext := filepath.Ext(filePath)
+	return t.WriteTagsContext(context.Background(), filePath, metadata)
+}
+
+func (t *Tagger) WriteTagsContext(ctx context.Context, filePath string, metadata *model.TrackMetadata) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ext := strings.ToLower(filepath.Ext(filePath))
 
 	t.logger.Info("writing tags",
 		zap.String("file", filePath),
@@ -33,26 +42,23 @@ func (t *Tagger) WriteTags(filePath string, metadata *model.TrackMetadata) error
 
 	switch ext {
 	case ".mp3":
-		return t.writeMP3Tags(filePath, metadata)
+		return t.WriteMP3TagsWithID3v2(filePath, metadata)
 	case ".flac":
-		return t.writeFLACTags(filePath, metadata)
+		return t.writeFLACTags(ctx, filePath, metadata)
 	default:
 		return fmt.Errorf("unsupported file format: %s", ext)
 	}
 }
 
-// writeMP3Tags 写入 MP3 ID3v2 标签
-func (t *Tagger) writeMP3Tags(filePath string, metadata *model.TrackMetadata) error {
-	return t.WriteMP3TagsWithID3v2(filePath, metadata)
-}
-
-// WriteLyricFile 写入 .lrc 歌词文件
+// WriteLyricFile 同步 .lrc 歌词文件，清空歌词时删除已有文件。
 func (t *Tagger) WriteLyricFile(audioPath string, lyrics string) error {
-	if lyrics == "" {
+	lrcPath := strings.TrimSuffix(audioPath, filepath.Ext(audioPath)) + ".lrc"
+	if strings.TrimSpace(lyrics) == "" {
+		if err := os.Remove(lrcPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove lyric file: %w", err)
+		}
 		return nil
 	}
-
-	lrcPath := audioPath[:len(audioPath)-len(filepath.Ext(audioPath))] + ".lrc"
 
 	if err := os.WriteFile(lrcPath, []byte(lyrics), 0644); err != nil {
 		return fmt.Errorf("failed to write lyric file: %w", err)

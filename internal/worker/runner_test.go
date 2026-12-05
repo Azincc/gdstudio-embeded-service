@@ -37,12 +37,13 @@ func (r *fakeRunnerRepo) ClaimNextPostProcess(owner string, _ time.Duration, sta
 	if len(r.post) == 0 {
 		return nil, nil
 	}
-	job := r.post[0]
-	for _, status := range statuses {
-		if job.Status == status {
-			r.post = r.post[1:]
-			job.LeaseOwner = owner
-			return job, nil
+	for i, job := range r.post {
+		for _, status := range statuses {
+			if job.Status == status {
+				r.post = append(r.post[:i], r.post[i+1:]...)
+				job.LeaseOwner = owner
+				return job, nil
+			}
 		}
 	}
 	return nil, nil
@@ -104,7 +105,7 @@ func (t *fakeRunnerTask) ProcessDownloadPayload(ctx context.Context, payload *Do
 	return nil
 }
 
-func (t *fakeRunnerTask) ProcessPostProcessPayload(ctx context.Context, payload *DownloadPayload) error {
+func (t *fakeRunnerTask) processPostProcess(ctx context.Context, payload *DownloadPayload, _ bool) error {
 	t.postOnce.Do(func() {
 		close(t.firstPostStarted)
 		<-t.releasePost
@@ -197,5 +198,44 @@ func TestRunLeasedCancelsActiveTaskWhenRepositoryIsCancelled(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("active task was not cancelled in time")
+	}
+}
+
+type blockedPostTask struct {
+	fakeRunnerTask
+	started chan string
+}
+
+func (t *blockedPostTask) processPostProcess(ctx context.Context, payload *DownloadPayload, _ bool) error {
+	t.started <- payload.LeaseOwner
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRunnerCanTagWhileScanIsBlockedWithOneSlot(t *testing.T) {
+	repo := &fakeRunnerRepo{post: []*model.Job{
+		{ID: "scanning", Status: model.JobStatusScanning},
+		{ID: "tagging", Status: model.JobStatusTagging},
+	}}
+	task := &blockedPostTask{started: make(chan string, 2)}
+	runner := &Runner{repo: repo, task: task, logger: zap.NewNop(), concurrency: 1, pollInterval: time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runner.Run(ctx)
+		close(done)
+	}()
+	defer func() { cancel(); <-done }()
+	owners := map[string]bool{}
+	for range 2 {
+		select {
+		case owner := <-task.started:
+			owners[owner] = true
+		case <-time.After(time.Second):
+			t.Fatal("post-processing was blocked by another job")
+		}
+	}
+	if len(owners) != 2 {
+		t.Fatalf("post-processors shared a lease owner: %v", owners)
 	}
 }

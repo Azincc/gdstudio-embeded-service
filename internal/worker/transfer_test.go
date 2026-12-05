@@ -71,7 +71,7 @@ func TestDownloadAudioResumesAndValidatesRange(t *testing.T) {
 				return nil
 			}
 			url := s.URL + "/song?signature=original"
-			if _, err := downloadAudio(context.Background(), url, dest, report); err == nil {
+			if _, err := downloadAudio(context.Background(), s.Client(), url, dest, report); err == nil {
 				t.Fatal("first transfer should be interrupted")
 			}
 			if _, err := os.Stat(dest); !os.IsNotExist(err) {
@@ -89,7 +89,7 @@ func TestDownloadAudioResumesAndValidatesRange(t *testing.T) {
 				f.Close()
 				offset++
 			}
-			gotSize, err := downloadAudio(context.Background(), s.URL+"/song?signature=renewed", dest, report)
+			gotSize, err := downloadAudio(context.Background(), s.Client(), s.URL+"/song?signature=renewed", dest, report)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,7 +122,7 @@ func TestDownloadAudioReportsSpeedWithUnknownLength(t *testing.T) {
 	var observed bool
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	n, err := downloadAudio(ctx, s.URL, filepath.Join(t.TempDir(), "audio.flac"), func(done, total, speed int64) error {
+	n, err := downloadAudio(ctx, s.Client(), s.URL, filepath.Join(t.TempDir(), "audio.flac"), func(done, total, speed int64) error {
 		if done == 5 && total == 0 && speed > 0 && !observed {
 			observed = true
 			close(continued)

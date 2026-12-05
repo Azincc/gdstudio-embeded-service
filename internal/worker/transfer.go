@@ -84,7 +84,7 @@ func loadCheckpoint(part string) (resumeCheckpoint, int64, error) {
 
 // downloadAudio returns only after a complete representation is published to dest.
 // A failed or interrupted response leaves the last verified prefix in dest.part.
-func downloadAudio(ctx context.Context, source, dest string, progress transferProgress) (int64, error) {
+func downloadAudio(ctx context.Context, client *http.Client, source, dest string, progress transferProgress) (int64, error) {
 	part := dest + ".part"
 	saved, offset, err := loadCheckpoint(part)
 	if err != nil {
@@ -106,7 +106,7 @@ func downloadAudio(ctx context.Context, source, dest string, progress transferPr
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 			req.Header.Set("If-Range", saved.Validator)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
 		}
@@ -300,7 +300,7 @@ func RemoveDownloadParts(workDir, jobID string) error {
 	if !info.IsDir() {
 		return errors.New("invalid download job directory")
 	}
-	for _, name := range []string{"audio.mp3.part", "audio.flac.part"} {
+	for _, name := range []string{"audio.mp3.part", "audio.flac.part", "audio.m4a.part", "audio.ogg.part"} {
 		for _, suffix := range []string{"", ".json"} {
 			if err := os.Remove(filepath.Join(dir, name+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err

@@ -1,14 +1,11 @@
 package repository
 
 import (
-	"errors"
 	"time"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"gorm.io/gorm"
 )
-
-var errMetadataJobAlreadyClaimed = errors.New("metadata job already claimed")
 
 // MetadataJobRepository manages metadata apply jobs.
 type MetadataJobRepository struct {
@@ -76,9 +73,7 @@ func (r *MetadataJobRepository) MarkDone(id, leaseOwner, filePath, message strin
 }
 
 func (r *MetadataJobRepository) ClaimNextQueued(owner string, leaseDuration time.Duration) (*model.MetadataJob, error) {
-	var claimed *model.MetadataJob
 	now := time.Now()
-	expiresAt := now.Add(leaseDuration)
 	recoverableStatuses := []string{
 		model.MetadataJobStatusReading,
 		model.MetadataJobStatusResolvingCover,
@@ -86,65 +81,16 @@ func (r *MetadataJobRepository) ClaimNextQueued(owner string, leaseDuration time
 		model.MetadataJobStatusTagging,
 		model.MetadataJobStatusScanning,
 	}
-
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		var job model.MetadataJob
-		result := tx.Where(
-			"status = ? OR (status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))",
-			model.MetadataJobStatusQueued,
-			recoverableStatuses,
-			now,
-		).
-			Order("created_at ASC").
-			Limit(1).
-			Find(&job)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return nil
-		}
-
-		updateResult := tx.Model(&model.MetadataJob{}).
-			Where(
-				"id = ? AND (status = ? OR (status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))",
-				job.ID,
-				model.MetadataJobStatusQueued,
-				recoverableStatuses,
-				now,
-			).
-			Updates(map[string]interface{}{
-				"status":           model.MetadataJobStatusReading,
-				"message":          "",
-				"error":            "",
-				"lease_owner":      owner,
-				"lease_expires_at": expiresAt,
-				"updated_at":       now,
-			})
-		if updateResult.Error != nil {
-			return updateResult.Error
-		}
-		if updateResult.RowsAffected == 0 {
-			return errMetadataJobAlreadyClaimed
-		}
-
-		job.Status = model.MetadataJobStatusReading
-		job.Message = ""
-		job.Error = ""
-		job.LeaseOwner = owner
-		job.LeaseExpiresAt = &expiresAt
-		job.UpdatedAt = now
-		claimed = &job
-		return nil
+	eligible := r.db.Where("status = ? OR (status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?))",
+		model.MetadataJobStatusQueued, recoverableStatuses, now)
+	return claimOldest[model.MetadataJob](r.db, eligible, map[string]interface{}{
+		"status":           model.MetadataJobStatusReading,
+		"message":          "",
+		"error":            "",
+		"lease_owner":      owner,
+		"lease_expires_at": now.Add(leaseDuration),
+		"updated_at":       now,
 	})
-
-	if errors.Is(err, errMetadataJobAlreadyClaimed) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return claimed, nil
 }
 
 func (r *MetadataJobRepository) RenewLease(id, owner string, leaseDuration time.Duration) error {

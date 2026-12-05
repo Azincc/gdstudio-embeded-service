@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -42,17 +43,24 @@ func main() {
 	}
 	defer logger.Sync()
 
-	log := logger.Get()
-	db, err := database.Open(cfg)
-	if err != nil {
-		log.Fatal("failed to init database", zap.Error(err))
+	if err := run(cfg, logger.Get()); err != nil {
+		logger.Error("worker stopped", zap.Error(err))
+		logger.Sync()
+		os.Exit(1)
 	}
+}
 
-	if err := repository.InitDB(db); err != nil {
-		log.Fatal("failed to migrate database", zap.Error(err))
+func run(cfg *config.Config, log *zap.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	db, err := database.Open(ctx, cfg)
+	if err != nil {
+		return err
 	}
+	defer database.Close(db, log)
+
 	if _, err := config.LoadSettings(db, cfg); err != nil {
-		log.Fatal("failed to load management settings", zap.Error(err))
+		return fmt.Errorf("load management settings: %w", err)
 	}
 
 	log.Info("starting embed-service Worker",
@@ -64,18 +72,18 @@ func main() {
 
 	jobRepo := repository.NewJobRepository(db)
 	metadataJobRepo := repository.NewMetadataJobRepository(db)
-	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version)
+	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version, cfg.Security.AllowedDownloadHosts...)
 	naviClient := navidrome.NewClient(&cfg.Navidrome, log)
 	taggerService := tagger.NewTagger(log)
 
-	if err := naviClient.Ping(); err != nil {
+	if err := naviClient.PingContext(ctx); err != nil {
 		log.Warn("navidrome ping failed", zap.Error(err))
 	} else {
 		log.Info("navidrome connection successful")
 	}
 
 	if err := os.MkdirAll(cfg.Storage.WorkDir, 0755); err != nil {
-		log.Fatal("failed to create work dir", zap.Error(err))
+		return fmt.Errorf("create work dir: %w", err)
 	}
 
 	downloadTask := worker.NewDownloadTask(
@@ -109,11 +117,14 @@ func main() {
 		cfg.Worker.PollInterval,
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	candidatesRunner := worker.NewCandidatesRunner(repository.NewMetadataCandidatesJobRepository(db), metadataResolver, log)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		candidatesRunner.Run(ctx, cfg.Worker.MaxConcurrent, cfg.Worker.PollInterval)
+	}()
 	go func() {
 		defer wg.Done()
 		runner.Run(ctx)
@@ -125,11 +136,8 @@ func main() {
 
 	log.Info("worker started", zap.Int("concurrency", cfg.Worker.MaxConcurrent))
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
+	<-ctx.Done()
 	log.Info("shutting down worker...")
-	cancel()
 	wg.Wait()
+	return nil
 }

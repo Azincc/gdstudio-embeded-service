@@ -19,6 +19,7 @@ cp .env.example .env
 
 # 编辑 .env 文件，至少配置以下内容：
 # NAVIDROME_BASE_URL=http://your-navidrome:4533
+# API_KEY 填入 openssl rand -hex 32 生成的私有密钥
 # NAVIDROME_USER=admin
 # NAVIDROME_PASSWORD=your-password
 # NAVIDROME_MUSIC_DIR=/path/to/your/music  # 本机 Navidrome 音乐目录
@@ -32,9 +33,10 @@ docker-compose logs -f embed-service
 # 5. 健康检查
 curl http://localhost:8080/healthz
 
-# 6. 查询队列状态
+# 6. 在调用 API 的终端加载同一密钥，再查询队列状态
+export API_KEY="$(sed -n 's/^API_KEY=//p' .env)"
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ### 2. 测试提交任务
@@ -43,7 +45,7 @@ curl http://localhost:8080/v1/jobs \
 # 提交一个下载任务
 curl -X POST http://localhost:8080/v1/jobs \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: dev-api-key-please-change-in-production" \
+  -H "X-API-Key: $API_KEY" \
   -d '{
     "source": "netease",
     "trackId": "5084198",
@@ -56,7 +58,7 @@ curl -X POST http://localhost:8080/v1/jobs \
 
 # 查询任务状态
 curl http://localhost:8080/v1/jobs/job_abc123 \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ## 🛠️ 本地开发
@@ -98,6 +100,7 @@ mkdir -p /work/tmp /work/data /music/library
 
 ```bash
 # 终端 1：运行 API 服务
+export API_KEY="$(openssl rand -hex 32)"
 go run cmd/api/main.go
 
 # 终端 2：运行 Worker
@@ -110,7 +113,7 @@ go run cmd/worker/main.go
 
 ```bash
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ### Prometheus 指标
@@ -144,7 +147,7 @@ MAX_CONCURRENT_JOBS=3  # 根据服务器性能调整
 JOB_POLL_INTERVAL=2s
 
 # API 密钥（生产环境必须修改！）
-API_KEY=your-secure-random-key-here
+API_KEY=<生成的私有密钥>
 ```
 
 ### 路径模板自定义
@@ -205,7 +208,7 @@ docker-compose logs -f embed-service
 
 # 查看任务列表
 curl http://localhost:8080/v1/jobs \
-  -H "X-API-Key: dev-api-key-please-change-in-production"
+  -H "X-API-Key: $API_KEY"
 ```
 
 ## 📈 性能调优

@@ -293,3 +293,20 @@ func TestEmptySearchListIsRetriedAsTransientFailure(t *testing.T) {
 		t.Fatalf("expected repeated searches for empty lists, got %d requests", requests.Load())
 	}
 }
+
+func TestUnmatchedResultsFollowedByEmptyIDSearch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("name") == "123" {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":"456","name":"Unrelated"}]`))
+	}))
+	defer server.Close()
+	client := NewClient(&config.GDStudioConfig{BaseURL: server.URL, Timeout: time.Second}, zap.NewNop(), "test")
+	_, err := client.ResolveMetadataContext(context.Background(), "netease", "123", "Title", "Artist")
+	if !errors.Is(err, ErrMetadataNotFound) {
+		t.Fatalf("expected unmatched track, got %v", err)
+	}
+}

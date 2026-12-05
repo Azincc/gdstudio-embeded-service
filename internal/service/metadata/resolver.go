@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
+	"github.com/azin/gdstudio-embed-service/internal/service/downloadhttp"
 	"github.com/azin/gdstudio-embed-service/internal/service/gdstudio"
 	id3v2 "github.com/bogem/id3v2/v2"
 	"go.uber.org/zap"
@@ -48,44 +48,25 @@ func NewResolver(
 	logger *zap.Logger,
 ) *Resolver {
 	return &Resolver{
-		cfg:      cfg,
-		gdClient: gdClient,
-		httpClient: &http.Client{
-			Timeout: 20 * time.Second,
-		},
-		logger: logger,
+		cfg:        cfg,
+		gdClient:   gdClient,
+		httpClient: downloadhttp.NewClient(cfg.Security.AllowedDownloadHosts),
+		logger:     logger,
 	}
 }
 
-func ResolveSongPath(cfg *config.Config, rawPath string) (string, error) {
-	musicDir := strings.TrimSpace(cfg.Storage.MusicDir)
-	if musicDir == "" {
-		return "", fmt.Errorf("music_dir is empty")
-	}
-
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath == "" {
-		return "", fmt.Errorf("song path is empty")
-	}
-
-	base := filepath.Clean(musicDir)
-	var resolved string
-	if filepath.IsAbs(rawPath) {
-		resolved = filepath.Clean(rawPath)
-	} else {
-		resolved = filepath.Join(base, filepath.FromSlash(rawPath))
-	}
-
-	rel, err := filepath.Rel(base, resolved)
+func ResolveSongPath(cfg *config.Config, libraryID, rawPath string) (string, error) {
+	resolved, err := cfg.Storage.LibraryPath(libraryID, rawPath)
 	if err != nil {
-		return "", fmt.Errorf("invalid song path: %w", err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("song path escapes music dir")
+		return "", err
 	}
 
 	if _, err := os.Stat(resolved); err != nil {
 		return "", fmt.Errorf("song file not found: %w", err)
+	}
+	lyricsPath := strings.TrimSuffix(resolved, filepath.Ext(resolved)) + ".lrc"
+	if _, err := cfg.Storage.LibraryPath(libraryID, lyricsPath); err != nil {
+		return "", fmt.Errorf("invalid lyric file path: %w", err)
 	}
 
 	return resolved, nil
@@ -114,7 +95,7 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 		}
 	}
 
-	absolutePath, err := ResolveSongPath(r.cfg, song.Path)
+	absolutePath, err := ResolveSongPath(r.cfg, song.LibraryID, song.Path)
 	if err != nil {
 		return nil, "", err
 	}
@@ -125,8 +106,12 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 		r.logger.Warn("failed to read current file tags, fallback to request",
 			zap.String("path", absolutePath),
 			zap.Error(readErr))
-	} else {
-		current = mergeMetadataFallback(readCurrent, currentFallback)
+	} else if readCurrent != (model.EditableMetadata{}) {
+		current = readCurrent
+		// Prefill required fields. An empty optional tag may have been explicitly
+		// cleared since Navidrome last indexed the song.
+		current.Title = firstNonEmpty(current.Title, currentFallback.Title)
+		current.Artist = firstNonEmpty(current.Artist, currentFallback.Artist)
 	}
 	current = sanitizeEditableMetadata(current)
 	if sidecarLyrics, sidecarErr := readSidecarLyrics(absolutePath); sidecarErr == nil {
@@ -382,46 +367,38 @@ func collectSourceLookupResults(
 	return resolvedBySource, lookupErrors, successfulLookups
 }
 
+func (r *Resolver) ValidateCoverURL(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid cover URL")
+	}
+	return downloadhttp.ValidateURL(u, r.cfg.Security.AllowedDownloadHosts)
+}
+
 func (r *Resolver) DownloadCover(ctx context.Context, rawURL string) ([]byte, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return nil, nil
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("create cover request failed: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-	if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
-		switch {
-		case strings.Contains(parsed.Host, "music.126.net"):
-			req.Header.Set("Referer", "https://music.163.com/")
-		case strings.Contains(parsed.Host, "qq.com"):
-			req.Header.Set("Referer", "https://y.qq.com/")
-		case strings.Contains(parsed.Host, "kuwo.cn"):
-			req.Header.Set("Referer", "https://www.kuwo.cn/")
-		}
+	var referer string
+	host := "." + strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	switch {
+	case strings.HasSuffix(host, ".music.126.net"):
+		referer = "https://music.163.com/"
+	case strings.HasSuffix(host, ".qq.com"):
+		referer = "https://y.qq.com/"
+	case strings.HasSuffix(host, ".kuwo.cn"):
+		referer = "https://www.kuwo.cn/"
 	}
-
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download cover failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download cover failed: status=%d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read cover response failed: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("cover response is empty")
-	}
-	return data, nil
+	return downloadhttp.DownloadCover(ctx, r.httpClient, rawURL, referer)
 }
 
 func sanitizeEditableMetadata(metadata model.EditableMetadata) model.EditableMetadata {
@@ -436,34 +413,6 @@ func sanitizeEditableMetadata(metadata model.EditableMetadata) model.EditableMet
 	metadata.Composer = strings.TrimSpace(metadata.Composer)
 	metadata.Label = strings.TrimSpace(metadata.Label)
 	return metadata
-}
-
-func mergeMetadataFallback(primary, fallback model.EditableMetadata) model.EditableMetadata {
-	if primary.Title == "" {
-		primary.Title = fallback.Title
-	}
-	if primary.Artist == "" {
-		primary.Artist = fallback.Artist
-	}
-	if primary.Album == "" {
-		primary.Album = fallback.Album
-	}
-	if primary.AlbumArtist == "" {
-		primary.AlbumArtist = fallback.AlbumArtist
-	}
-	if primary.TrackNumber == 0 {
-		primary.TrackNumber = fallback.TrackNumber
-	}
-	if primary.DiscNumber == 0 {
-		primary.DiscNumber = fallback.DiscNumber
-	}
-	if primary.Year == 0 {
-		primary.Year = fallback.Year
-	}
-	if primary.Genre == "" {
-		primary.Genre = fallback.Genre
-	}
-	return primary
 }
 
 func candidateKey(metadata model.EditableMetadata) string {

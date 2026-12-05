@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
+	"github.com/azin/gdstudio-embed-service/internal/service/downloadhttp"
 	"github.com/go-resty/resty/v2"
 	"go.uber.org/zap"
 )
@@ -22,24 +24,29 @@ var ErrMetadataEmptyResponse = errors.New("gdmusic metadata search returned empt
 
 // Client GDStudio API 客户端
 type Client struct {
-	apiURL string
-	client *resty.Client
-	logger *zap.Logger
+	apiURL         string
+	client         *resty.Client
+	downloadClient *http.Client
+	logger         *zap.Logger
 }
 
 // NewClient 创建客户端
-func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger, version string) *Client {
+func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger, version string, allowedDownloadHosts ...string) *Client {
 	client := resty.New().
 		SetTimeout(cfg.Timeout).
 		SetRetryCount(cfg.RetryCount).
 		SetHeader("User-Agent", "echo-embed/"+strings.TrimPrefix(version, "v"))
 
 	return &Client{
-		apiURL: strings.TrimRight(cfg.BaseURL, "/") + "/api.php",
-		client: client,
-		logger: logger,
+		apiURL:         strings.TrimRight(cfg.BaseURL, "/") + "/api.php",
+		client:         client,
+		downloadClient: downloadhttp.NewClient(allowedDownloadHosts),
+		logger:         logger,
 	}
 }
+
+// DownloadClient fetches media from the configured download hosts.
+func (c *Client) DownloadClient() *http.Client { return c.downloadClient }
 
 // URLResult 音频 URL 结果
 type URLResult struct {
@@ -86,7 +93,6 @@ func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, ti
 	}
 
 	var lastErr error
-	sawEmptyResponse := false
 	sawNonEmptyResponse := false
 	for _, keyword := range keywords {
 		if err := ctx.Err(); err != nil {
@@ -98,7 +104,6 @@ func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, ti
 			continue
 		}
 		if len(items) == 0 {
-			sawEmptyResponse = true
 			continue
 		}
 		sawNonEmptyResponse = true
@@ -117,11 +122,11 @@ func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, ti
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if lastErr != nil {
 		return nil, lastErr
-	}
-	if sawEmptyResponse {
-		return nil, ErrMetadataEmptyResponse
 	}
 	if sawNonEmptyResponse {
 		return nil, ErrMetadataNotFound
@@ -414,37 +419,11 @@ func (c *Client) DownloadCoverContext(ctx context.Context, source, coverURL stri
 	var lastErr error
 
 	for _, candidate := range candidates {
-		req := c.client.R().
-			SetContext(ctx).
-			SetHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-		if referer != "" {
-			req.SetHeader("Referer", referer)
+		data, err := downloadhttp.DownloadCover(ctx, c.downloadClient, candidate, referer)
+		if err == nil {
+			return data, nil
 		}
-
-		c.logger.Debug("downloading cover", zap.String("url", candidate))
-
-		resp, err := req.Get(candidate)
-		if err != nil {
-			lastErr = fmt.Errorf("download failed: %w", err)
-			continue
-		}
-		if resp.StatusCode() != 200 {
-			lastErr = fmt.Errorf("unexpected status code: %d", resp.StatusCode())
-			c.logger.Debug("cover download attempt failed",
-				zap.String("url", candidate),
-				zap.Int("status", resp.StatusCode()))
-			continue
-		}
-		if len(resp.Body()) == 0 {
-			lastErr = fmt.Errorf("empty cover response")
-			continue
-		}
-
-		c.logger.Debug("cover downloaded",
-			zap.String("url", candidate),
-			zap.Int("size", len(resp.Body())))
-
-		return resp.Body(), nil
+		lastErr = err
 	}
 
 	if lastErr != nil {

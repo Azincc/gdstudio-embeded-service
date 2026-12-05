@@ -104,12 +104,12 @@ function updateEditor() {
   const password = $("navidrome_password");
   password.disabled = clear;
   const confirmPassword = passwordOriginChanged() && !clear && !password.value;
-  password.setCustomValidity(confirmPassword ? "服务器地址已更改，请重新输入密码或选择清除已保存的密码。" : "");
+  password.setCustomValidity(confirmPassword ? "服务器地址已更改，请输入新密码或清除当前凭据。" : "");
   $("password-hint").textContent = confirmPassword
-    ? "服务器地址已更改，请重新输入密码或选择清除已保存的密码。"
-    : clear ? "保存配置后将清除当前密码。"
-    : settings?.navidrome_password_set ? "已有密码。留空可保留，输入新密码可替换。"
-    : "尚未设置密码。";
+    ? "服务器地址已更改，请输入新密码或清除当前凭据。"
+    : clear ? "保存配置后将清除当前凭据。"
+    : settings?.navidrome_password_set ? "已配置登录凭据。留空可保留，输入密码可替换。"
+    : "尚未设置登录凭据。";
   const dirty = Object.keys(changes()).length > 0;
   $("save").disabled = !dirty || saving;
   return dirty;
@@ -207,7 +207,7 @@ const statuses = {
 };
 
 const jobActions = { queued: "pause", resolving: "pause", downloading: "pause", paused: "resume", failed: "retry" };
-const actionLabels = { pause: "暂停", resume: "继续", retry: "重试" };
+const actionLabels = { pause: "暂停", resume: "恢复", retry: "重试", cancel: "取消", delete: "删除" };
 
 function sizeLabel(bytes) {
   if (bytes < 1024) return Math.round(bytes) + " B";
@@ -248,11 +248,13 @@ function updateJobRow(row, job) {
   const error = field(".job-error");
   error.textContent = job.status === "failed" ? job.error || "" : "";
   error.hidden = !error.textContent;
-  const button = field(".job-action");
-  const action = Object.hasOwn(jobActions, job.status) && jobActions[job.status];
-  button.hidden = !action;
-  if (action) {
-    button.dataset.action = action;
+  const transition = field('[data-role="transition"]');
+  transition.dataset.action = Object.hasOwn(jobActions, job.status) ? jobActions[job.status] : "";
+  transition.hidden = !transition.dataset.action;
+  field('[data-action="cancel"]').hidden = !Object.hasOwn(statuses, job.status) ||
+    ["done", "failed", "cancelled"].includes(job.status);
+  for (const button of row.querySelectorAll(".job-action:not([hidden])")) {
+    const action = button.dataset.action;
     button.textContent = actionLabels[action];
     button.setAttribute("aria-label", actionLabels[action] + " " + title);
     button.disabled = editingQueue;
@@ -333,7 +335,7 @@ function setNewJobOpen(open) {
   if (open) $("job-track").focus();
 }
 
-async function changeQueue(path, body, onSuccess) {
+async function changeQueue(path, options, onSuccess) {
   if (editingQueue) return;
   const current = sessionId;
   editingQueue = true;
@@ -342,7 +344,7 @@ async function changeQueue(path, body, onSuccess) {
   controls.forEach(button => { button.disabled = true; });
   showMessage("jobs-feedback", "正在提交…");
   try {
-    const result = await request(path, token, {method: "POST", body});
+    const result = await request(path, token, options);
     if (current === sessionId) showMessage("jobs-feedback", onSuccess(result), "success");
   } catch (error) {
     if (current === sessionId) handleError("jobs-feedback", error);
@@ -374,7 +376,7 @@ $("new-job-form").addEventListener("submit", event => {
   for (const id of ["job-source", "job-track", "job-library"]) $(id).value = $(id).value.trim();
   if (!$("new-job-form").reportValidity()) return;
   const body = {source: $("job-source").value, track_id: $("job-track").value, library_id: $("job-library").value, title: $("job-title").value.trim()};
-  changeQueue("v1/jobs", body, result => {
+  changeQueue("v1/jobs", {method: "POST", body}, result => {
     $("job-track").value = "";
     $("job-title").value = "";
     $("job-filter").value = "";
@@ -382,16 +384,23 @@ $("new-job-form").addEventListener("submit", event => {
     rememberNavigation();
     setNewJobOpen(false);
     $("toggle-new-job").focus();
-    return result.message === "job already exists" ? "该曲目已在任务列表中。" : "已加入下载队列。";
+    return result.existing || result.message === "job already exists" ? "该曲目已在任务列表中。" : "已加入下载队列。";
   });
 });
 $("jobs-list").addEventListener("click", event => {
   const button = event.target.closest(".job-action");
   if (!button || button.hidden) return;
-  const id = button.closest(".job").dataset.id;
+  const row = button.closest(".job");
   const action = button.dataset.action;
-  const confirmation = {pause: "任务已暂停。", resume: "任务已继续排队。", retry: "任务已重新排队。"};
-  changeQueue("v1/jobs/" + encodeURIComponent(id) + "/" + action, null, () => confirmation[action]);
+  const path = "v1/jobs/" + encodeURIComponent(row.dataset.id);
+  if (action === "delete") {
+    if (window.confirm("确定删除「" + row.querySelector(".job-title").textContent + "」的下载任务吗？")) {
+      changeQueue(path, {method: "DELETE"}, () => "任务已删除。");
+    }
+    return;
+  }
+  const confirmation = {pause: "任务已暂停。", resume: "任务已恢复排队。", retry: "任务已重新排队。", cancel: "任务已取消。"};
+  changeQueue(path + "/" + action, {method: "POST"}, () => confirmation[action]);
 });
 $("settings-form").addEventListener("input", () => {
   showMessage("save-message", updateEditor() ? "有未保存的更改" : "");

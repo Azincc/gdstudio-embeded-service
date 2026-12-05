@@ -2,6 +2,7 @@ package gdstudio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -53,6 +54,9 @@ func retryMetadataWithPolicy(
 		lastErr = fn(retryCtx)
 		if lastErr == nil {
 			return nil
+		}
+		if errors.Is(lastErr, ErrMetadataNotFound) {
+			return lastErr
 		}
 		if err := retryCtx.Err(); err != nil {
 			return fmt.Errorf("metadata retry stopped: %w; last error: %v", err, lastErr)

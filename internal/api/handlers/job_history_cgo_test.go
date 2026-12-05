@@ -57,7 +57,7 @@ func TestPersistedJobHistoryPagination(t *testing.T) {
 
 	db, _ = open()
 	router := gin.New()
-	router.GET("/v1/jobs", NewJobHandler(nil, repository.NewJobRepository(db), zap.NewNop(), "").List)
+	router.GET("/v1/jobs", NewJobHandler(nil, repository.NewJobRepository(db), zap.NewNop(), "", time.Now()).List)
 	for _, tc := range []struct {
 		query               string
 		total, count, first int

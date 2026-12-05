@@ -29,6 +29,8 @@ echo "Build completed"
 if [ ! -f .env ]; then
     echo ""
     echo "Creating .env file..."
+    umask 077
+    embed_api_key=$(openssl rand -hex 32)
     cat > .env << 'EOF'
 NAVIDROME_BASE_URL=http://localhost:4533
 NAVIDROME_USER=admin
@@ -39,6 +41,7 @@ JOB_POLL_INTERVAL=2s
 DOWNLOAD_TIMEOUT=600s
 LOG_LEVEL=info
 EOF
+    printf 'API_KEY=%s\n' "$embed_api_key" >> .env
     echo ".env file created (please edit it with your actual Navidrome credentials)"
 fi
 
@@ -56,6 +59,7 @@ echo "2. Create writable work and music directories if you run locally:"
 echo "   mkdir -p /work/tmp /work/data /music/library"
 echo ""
 echo "3. Start API server (Terminal 1):"
+echo '   export API_KEY="$(sed -n "s/^API_KEY=//p" .env)"'
 echo "   ./bin/api"
 echo ""
 echo "4. Start Worker (Terminal 2):"
@@ -67,7 +71,7 @@ echo ""
 echo "6. Submit a test job:"
 echo "   curl -X POST http://localhost:8080/v1/jobs \\"
 echo "     -H 'Content-Type: application/json' \\"
-echo "     -H 'X-API-Key: dev-api-key-please-change-in-production' \\"
+echo "     -H \"X-API-Key: \$API_KEY\" \\"
 echo "     -d '{\"source\":\"netease\",\"track_id\":\"5084198\",\"library_id\":\"default\"}'"
 echo ""
 echo "See TESTING.md for detailed testing guide."

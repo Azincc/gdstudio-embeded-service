@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/gin-gonic/gin"
@@ -17,16 +16,13 @@ func Auth(cfg *config.SecurityConfig) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
-		// 从 Header 获取 API Key
 		apiKey := c.GetHeader("X-API-Key")
-		if apiKey == "" {
-			// 尝试从 Query 获取
-			apiKey = c.Query("api_key")
-		}
-
-		if apiKey == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing api key"})
-			c.Abort()
+		switch apiKey {
+		case "":
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing X-API-Key header"})
+			return
+		case "dev-api-key-please-change-in-production", "your-secure-api-key-here", "your-secure-api-key", "change-me":
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "请在部署配置中设置私有 API_KEY 并重启服务。"})
 			return
 		}
 
@@ -42,24 +38,10 @@ func Auth(cfg *config.SecurityConfig) gin.HandlerFunc {
 	}
 }
 
-// ManagementToken runs after Auth. The public sample token must never grant configuration access.
-func ManagementToken(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
-	switch c.GetHeader("X-API-Key") {
-	case "":
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "请通过 X-API-Key 提供管理 Token"})
-	case "dev-api-key-please-change-in-production":
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "请先在部署配置中将 API_KEY 更换为私有 Token，重启后再登录管理台。"})
-	default:
-		c.Next()
-	}
-}
-
 // CORS 跨域中间件
 func CORS() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, X-API-Key")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PATCH, PUT, DELETE")
 
@@ -69,20 +51,5 @@ func CORS() gin.HandlerFunc {
 		}
 
 		c.Next()
-	}
-}
-
-// RequestLogger 请求日志中间件
-func RequestLogger() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// 跳过健康检查日志
-		if strings.HasPrefix(c.Request.URL.Path, "/healthz") {
-			c.Next()
-			return
-		}
-
-		c.Next()
-
-		// Gin 自带的日志已经足够
 	}
 }

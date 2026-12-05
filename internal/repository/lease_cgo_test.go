@@ -4,6 +4,7 @@ package repository
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -101,6 +102,107 @@ func TestPauseResumeFencesPartialDownload(t *testing.T) {
 	}
 	if err := repo.Delete(job.ID); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("repeat delete: %v", err)
+	}
+}
+
+func TestOrdinaryResubmission(t *testing.T) {
+	repo := NewJobRepository(openLeaseTestDB(t))
+	for _, tc := range []struct {
+		status  string
+		replace bool
+	}{
+		{model.JobStatusFailed, true},
+		{model.JobStatusCancelled, true},
+		{model.JobStatusDone, false},
+		{model.JobStatusPaused, false},
+	} {
+		old := model.Job{ID: tc.status, IdempotencyKey: tc.status, Status: tc.status}
+		if err := repo.Create(&old); err != nil {
+			t.Fatal(err)
+		}
+		candidate := model.Job{ID: "new-" + tc.status, IdempotencyKey: old.IdempotencyKey, Status: model.JobStatusQueued}
+		job, replaced, err := repo.CreateOrReuse(candidate, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.replace {
+			if replaced != old.ID || job.ID != candidate.ID || job.Status != model.JobStatusQueued {
+				t.Fatalf("%s: replaced=%q job=%+v", tc.status, replaced, job)
+			}
+		} else if replaced != "" || job.ID != old.ID || job.Status != tc.status {
+			t.Fatalf("%s: replaced=%q job=%+v", tc.status, replaced, job)
+		}
+	}
+}
+
+func TestConcurrentForceCreatesAndClaimsOneDownload(t *testing.T) {
+	repo := NewJobRepository(openLeaseTestDB(t))
+	old := model.Job{ID: "old", IdempotencyKey: "song", Status: model.JobStatusDone}
+	if err := repo.Create(&old); err != nil {
+		t.Fatal(err)
+	}
+	const callers = 8
+	type reply struct {
+		job      *model.Job
+		replaced string
+		err      error
+	}
+	results := make(chan reply, callers)
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		go func(i int) {
+			<-start
+			candidate := model.Job{ID: fmt.Sprintf("new-%d", i), IdempotencyKey: old.IdempotencyKey, Status: model.JobStatusQueued}
+			job, replaced, err := repo.CreateOrReuse(candidate, true)
+			results <- reply{job: job, replaced: replaced, err: err}
+		}(i)
+	}
+	close(start)
+	var id string
+	var replacements int
+	for i := 0; i < callers; i++ {
+		res := <-results
+		if res.err != nil || res.job == nil || res.job.Status != model.JobStatusQueued {
+			t.Fatalf("create: job=%+v err=%v", res.job, res.err)
+		}
+		if i == 0 {
+			id = res.job.ID
+		}
+		if res.job.ID != id {
+			t.Fatalf("same key returned both %q and %q", id, res.job.ID)
+		}
+		if res.replaced == old.ID {
+			replacements++
+		}
+	}
+	if replacements != 1 {
+		t.Fatalf("old job was replaced %d times", replacements)
+	}
+
+	start = make(chan struct{})
+	for i := 0; i < callers; i++ {
+		go func(i int) {
+			<-start
+			job, err := repo.ClaimNextQueued(fmt.Sprintf("worker-%d", i), time.Minute)
+			results <- reply{job: job, err: err}
+		}(i)
+	}
+	close(start)
+	var claims int
+	for i := 0; i < callers; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.job != nil {
+			if res.job.ID != id || res.job.Status != model.JobStatusResolving {
+				t.Fatalf("unexpected claim: %+v", res.job)
+			}
+			claims++
+		}
+	}
+	if claims != 1 {
+		t.Fatalf("new job was claimed %d times", claims)
 	}
 }
 

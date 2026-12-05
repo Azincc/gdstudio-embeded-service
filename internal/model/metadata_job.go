@@ -31,6 +31,11 @@ type MetadataSearchOptions struct {
 	Artist     string   `json:"artist"`
 }
 
+type MetadataCandidatesRequest struct {
+	Song   SongMetadataReference `json:"song" binding:"required"`
+	Search MetadataSearchOptions `json:"search"`
+}
+
 // EditableMetadata is the JSON payload exchanged with Echoes for metadata editing.
 type EditableMetadata struct {
 	Title       string `json:"title"`

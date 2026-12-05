@@ -1,20 +1,18 @@
 package repository
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // JobRepository 任务仓库
 type JobRepository struct {
 	db *gorm.DB
 }
-
-var errJobAlreadyClaimed = errors.New("job already claimed")
 
 var downloadableStatuses = []string{model.JobStatusQueued, model.JobStatusResolving, model.JobStatusDownloading}
 
@@ -43,17 +41,31 @@ func (r *JobRepository) FindByID(id string) (*model.Job, error) {
 	return &job, nil
 }
 
-// FindByIdempotencyKey 根据幂等键查询任务
-func (r *JobRepository) FindByIdempotencyKey(key string) (*model.Job, error) {
-	var job model.Job
-	err := r.db.Where("idempotency_key = ?", key).First(&job).Error
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, nil
+// CreateOrReuse returns the row for this idempotency key and the ID of any
+// replaced job whose temporary files can be removed after the commit.
+func (r *JobRepository) CreateOrReuse(candidate model.Job, force bool) (*model.Job, string, error) {
+	var replaced model.Job
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		// Old soft-deleted rows also hold the unique idempotency key.
+		replaceable := []string{model.JobStatusFailed, model.JobStatusCancelled}
+		if force {
+			replaceable = append(replaceable, model.JobStatusDone)
 		}
-		return nil, err
+		obsolete := tx.Unscoped().Where("idempotency_key = ?", candidate.IdempotencyKey).
+			Where("deleted_at IS NOT NULL OR status IN ?", replaceable)
+		if err := obsolete.Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).Delete(&replaced).Error; err != nil {
+			return err
+		}
+		// Repeated requests refresh only the timestamp and receive the existing row.
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "idempotency_key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"updated_at"}),
+		}, clause.Returning{}).Create(&candidate).Error
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	return &job, nil
+	return &candidate, replaced.ID, nil
 }
 
 // Worker writes are fenced even while a paused task is still winding down.
@@ -83,13 +95,6 @@ func (r *JobRepository) UpdateLeased(job *model.Job, leaseOwner string) error {
 	}
 	result := r.activeLease(job.ID, leaseOwner).Updates(updates)
 	return r.leasedUpdateError(result, job.ID)
-}
-
-// Touch 刷新任务时间戳，不改变创建时间或队列顺序。
-func (r *JobRepository) Touch(id string) error {
-	return r.db.Model(&model.Job{}).
-		Where("id = ?", id).
-		Update("updated_at", time.Now()).Error
 }
 
 func (r *JobRepository) Pause(id string) error {
@@ -243,59 +248,13 @@ func (r *JobRepository) ClaimNextPostProcess(owner string, leaseDuration time.Du
 	if len(statuses) == 0 {
 		return nil, nil
 	}
-
-	var claimed *model.Job
 	now := time.Now()
-	expiresAt := now.Add(leaseDuration)
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		var job model.Job
-		result := tx.Where(
-			"status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-			statuses,
-			now,
-		).
-			Order("created_at ASC").
-			Limit(1).
-			Find(&job)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return nil
-		}
-
-		updateResult := tx.Model(&model.Job{}).
-			Where(
-				"id = ? AND status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-				job.ID,
-				job.Status,
-				now,
-			).
-			Updates(map[string]interface{}{
-				"lease_owner":      owner,
-				"lease_expires_at": expiresAt,
-				"updated_at":       now,
-			})
-		if updateResult.Error != nil {
-			return updateResult.Error
-		}
-		if updateResult.RowsAffected == 0 {
-			return errJobAlreadyClaimed
-		}
-
-		job.LeaseOwner = owner
-		job.LeaseExpiresAt = &expiresAt
-		job.UpdatedAt = now
-		claimed = &job
-		return nil
+	eligible := r.db.Where("status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)", statuses, now)
+	return claimOldest[model.Job](r.db, eligible, map[string]interface{}{
+		"lease_owner":      owner,
+		"lease_expires_at": now.Add(leaseDuration),
+		"updated_at":       now,
 	})
-	if errors.Is(err, errJobAlreadyClaimed) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return claimed, nil
 }
 
 // CountByStatus 统计指定状态的任务数量
@@ -307,67 +266,17 @@ func (r *JobRepository) CountByStatus(status string) (int64, error) {
 
 // ClaimNextQueued 原子领取一条最老的排队任务，或恢复租约已过期的下载任务。
 func (r *JobRepository) ClaimNextQueued(owner string, leaseDuration time.Duration) (*model.Job, error) {
-	var claimed *model.Job
 	now := time.Now()
-	expiresAt := now.Add(leaseDuration)
-	err := r.db.Transaction(func(tx *gorm.DB) error {
-		var job model.Job
-		result := tx.Where(
-			"status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-			downloadableStatuses,
-			now,
-		).
-			Order("created_at ASC").
-			Limit(1).
-			Find(&job)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return nil
-		}
-
-		updateResult := tx.Model(&model.Job{}).
-			Where(
-				"id = ? AND status = ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
-				job.ID,
-				job.Status,
-				now,
-			).
-			Updates(map[string]interface{}{
-				"status":                 model.JobStatusResolving,
-				"message":                "",
-				"error":                  "",
-				"speed_bytes_per_second": 0,
-				"lease_owner":            owner,
-				"lease_expires_at":       expiresAt,
-				"updated_at":             now,
-			})
-		if updateResult.Error != nil {
-			return updateResult.Error
-		}
-		if updateResult.RowsAffected == 0 {
-			return errJobAlreadyClaimed
-		}
-
-		job.Status = model.JobStatusResolving
-		job.Message = ""
-		job.Error = ""
-		job.SpeedBytesPerSecond = 0
-		job.LeaseOwner = owner
-		job.LeaseExpiresAt = &expiresAt
-		job.UpdatedAt = now
-		claimed = &job
-		return nil
+	eligible := r.db.Where("status IN ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)", downloadableStatuses, now)
+	return claimOldest[model.Job](r.db, eligible, map[string]interface{}{
+		"status":                 model.JobStatusResolving,
+		"message":                "",
+		"error":                  "",
+		"speed_bytes_per_second": 0,
+		"lease_owner":            owner,
+		"lease_expires_at":       now.Add(leaseDuration),
+		"updated_at":             now,
 	})
-	if errors.Is(err, errJobAlreadyClaimed) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	return claimed, nil
 }
 
 // QueuePostProcess 把下载完成的任务交给独立后处理循环，并释放当前租约。
@@ -442,6 +351,22 @@ func (r *JobRepository) DeleteOldJobs(days int) error {
 
 // InitDB 初始化数据库
 func InitDB(db *gorm.DB) error {
+	// A migration and its version marker commit together. The first INSERT is
+	// a write, so concurrent processes serialize before inspecting the schema.
+	if err := db.Exec("CREATE TABLE IF NOT EXISTS embed_schema_migrations (version INTEGER PRIMARY KEY)").Error; err != nil {
+		return err
+	}
+	const schemaVersion = 1 // Increment when the job schema or its indexes change.
+	return db.Transaction(func(tx *gorm.DB) error {
+		claimed := tx.Exec("INSERT INTO embed_schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING", schemaVersion)
+		if claimed.Error != nil || claimed.RowsAffected == 0 {
+			return claimed.Error
+		}
+		return migrateJobTables(tx)
+	})
+}
+
+func migrateJobTables(db *gorm.DB) error {
 	// 自动迁移表结构
 	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}); err != nil {
 		return fmt.Errorf("failed to migrate database: %w", err)

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -33,18 +34,20 @@ type GDStudioConfig struct {
 }
 
 type NavidromeConfig struct {
-	BaseURL     string        `mapstructure:"base_url"`
-	Username    string        `mapstructure:"username"`
-	Password    string        `mapstructure:"password"`
-	APIVersion  string        `mapstructure:"api_version"`
-	ScanTimeout time.Duration `mapstructure:"scan_timeout"`
+	BaseURL    string `mapstructure:"base_url"`
+	Username   string `mapstructure:"username"`
+	Password   string `mapstructure:"password"`
+	Token      string `mapstructure:"token"`
+	Salt       string `mapstructure:"salt"`
+	APIVersion string `mapstructure:"api_version"`
 }
 
 type StorageConfig struct {
-	WorkDir           string   `mapstructure:"work_dir"`
-	MusicDir          string   `mapstructure:"music_dir"`
-	PathTemplate      string   `mapstructure:"path_template"`
-	AllowedExtensions []string `mapstructure:"allowed_extensions"`
+	WorkDir           string          `mapstructure:"work_dir"`
+	MusicDir          string          `mapstructure:"music_dir"`
+	Libraries         []LibraryConfig `mapstructure:"libraries"`
+	PathTemplate      string          `mapstructure:"path_template"`
+	AllowedExtensions []string        `mapstructure:"allowed_extensions"`
 }
 
 type WorkerConfig struct {
@@ -111,6 +114,11 @@ func Load(configPath string) (*Config, error) {
 
 	// 自动读取环境变量
 	v.AutomaticEnv()
+	v.SetDefault("security.rate_limit.enabled", true)
+	v.SetDefault("security.rate_limit.requests_per_minute", 60)
+	v.SetDefault("security.allowed_download_hosts", []string{
+		"*.163.com", "*.music.126.net", "*.kuwo.cn", "*.gdstudio.xyz", "*.qq.com", "*.kugou.com", "*.migu.cn",
+	})
 
 	// 环境变量覆盖
 	v.BindEnv("server.port", "PORT")
@@ -118,22 +126,35 @@ func Load(configPath string) (*Config, error) {
 	v.BindEnv("navidrome.base_url", "NAVIDROME_BASE_URL")
 	v.BindEnv("navidrome.username", "NAVIDROME_USER")
 	v.BindEnv("navidrome.password", "NAVIDROME_PASSWORD")
+	v.BindEnv("navidrome.token", "NAVIDROME_TOKEN")
+	v.BindEnv("navidrome.salt", "NAVIDROME_SALT")
+	v.BindEnv("storage.work_dir", "WORK_DIR")
 	v.BindEnv("storage.music_dir", "NAVIDROME_MUSIC_DIR")
 	v.BindEnv("database.dsn", "DATABASE_URL")
 	v.BindEnv("worker.max_concurrent", "MAX_CONCURRENT_JOBS")
 	v.BindEnv("worker.poll_interval", "JOB_POLL_INTERVAL")
 	v.BindEnv("worker.download_timeout", "DOWNLOAD_TIMEOUT")
+	v.BindEnv("security.allowed_download_hosts", "ALLOWED_DOWNLOAD_HOSTS")
+	v.BindEnv("worker.scan_timeout", "SCAN_TIMEOUT")
+	v.BindEnv("security.rate_limit.enabled", "RATE_LIMIT_ENABLED")
+	v.BindEnv("security.rate_limit.requests_per_minute", "RATE_LIMIT_REQUESTS_PER_MINUTE")
 	v.BindEnv("logging.level", "LOG_LEVEL")
 
 	// 读取配置文件
 	if err := v.ReadInConfig(); err != nil {
-		return nil, fmt.Errorf("failed to read config: %w", err)
+		var missing viper.ConfigFileNotFoundError
+		if configPath != "" || !errors.As(err, &missing) {
+			return nil, fmt.Errorf("failed to read config: %w", err)
+		}
 	}
 
+	// 旧部署可能仅配置了 navidrome.scan_timeout。
+	if !v.IsSet("worker.scan_timeout") && v.IsSet("navidrome.scan_timeout") {
+		v.Set("worker.scan_timeout", v.Get("navidrome.scan_timeout"))
+	}
 	// 兼容纯数字秒值（例如 DOWNLOAD_TIMEOUT=600）
 	normalizeDurationValues(v, []string{
 		"gdstudio.timeout",
-		"navidrome.scan_timeout",
 		"worker.download_timeout",
 		"worker.poll_interval",
 		"worker.tag_write_timeout",
@@ -148,12 +169,21 @@ func Load(configPath string) (*Config, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	if (cfg.Navidrome.Token == "") != (cfg.Navidrome.Salt == "") {
+		return nil, errors.New("navidrome.token and navidrome.salt must be configured together")
+	}
 
 	// 应用默认值
 	setDefaults(&cfg)
+	if err := cfg.Storage.validateLibraries(); err != nil {
+		return nil, err
+	}
 
 	// 从环境变量覆盖首个 API Key，便于 Docker Compose 从 .env 注入。
 	applyAPIKeyOverride(v, &cfg)
+	if cfg.Security.RateLimit.Enabled && cfg.Security.RateLimit.RequestsPerMinute <= 0 {
+		return nil, fmt.Errorf("security.rate_limit.requests_per_minute must be positive when rate limiting is enabled")
+	}
 
 	return &cfg, nil
 }
@@ -168,6 +198,15 @@ func setDefaults(cfg *Config) {
 	if cfg.GDStudio.Timeout == 0 {
 		cfg.GDStudio.Timeout = 15 * time.Second
 	}
+	if cfg.GDStudio.BaseURL == "" {
+		cfg.GDStudio.BaseURL = "https://music-api.gdstudio.xyz"
+	}
+	if cfg.Storage.WorkDir == "" {
+		cfg.Storage.WorkDir = "/work/tmp"
+	}
+	if cfg.Storage.MusicDir == "" {
+		cfg.Storage.MusicDir = "/music/library"
+	}
 	if cfg.Navidrome.APIVersion == "" {
 		cfg.Navidrome.APIVersion = "1.16.1"
 	}
@@ -179,6 +218,15 @@ func setDefaults(cfg *Config) {
 	}
 	if cfg.Worker.DownloadTimeout == 0 {
 		cfg.Worker.DownloadTimeout = 600 * time.Second
+	}
+	if cfg.Worker.TagWriteTimeout <= 0 {
+		cfg.Worker.TagWriteTimeout = 30 * time.Second
+	}
+	if cfg.Worker.MoveTimeout <= 0 {
+		cfg.Worker.MoveTimeout = 10 * time.Second
+	}
+	if cfg.Worker.ScanTimeout <= 0 {
+		cfg.Worker.ScanTimeout = 5 * time.Minute
 	}
 	if cfg.Database.Driver == "" {
 		cfg.Database.Driver = "sqlite"

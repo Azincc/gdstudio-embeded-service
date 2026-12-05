@@ -54,7 +54,7 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 		zap.String("song_id", job.SongID),
 		zap.String("path", job.SongPath))
 
-	filePath, err := metadatasvc.ResolveSongPath(t.cfg, job.SongPath)
+	filePath, err := metadatasvc.ResolveSongPath(t.cfg, job.LibraryID, job.SongPath)
 	if err != nil {
 		t.markFailed(job, err)
 		return err
@@ -97,7 +97,7 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 	trackMetadata := &model.TrackMetadata{
 		Title:       editable.Title,
 		Artist:      editable.Artist,
-		AlbumArtist: firstNonEmptyString(editable.AlbumArtist, editable.Artist),
+		AlbumArtist: editable.AlbumArtist,
 		Album:       editable.Album,
 		TrackNumber: editable.TrackNumber,
 		DiscNumber:  editable.DiscNumber,
@@ -119,19 +119,22 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 		zap.Bool("has_cover", len(coverData) > 0),
 		zap.Bool("has_lyrics", editable.Lyrics != ""))
 
-	if err := t.tagger.WriteTags(filePath, trackMetadata); err != nil {
+	tagCtx := ctx
+	if timeout := t.cfg.Worker.TagWriteTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		tagCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if err := t.tagger.WriteTagsContext(tagCtx, filePath, trackMetadata); err != nil {
 		t.markFailed(job, err)
 		return fmt.Errorf("write tags failed: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if editable.Lyrics != "" {
-		if err := t.tagger.WriteLyricFile(filePath, editable.Lyrics); err != nil {
-			t.logger.Warn("write lyric file failed",
-				zap.String("job_id", job.ID),
-				zap.Error(err))
-		}
+	if err := t.tagger.WriteLyricFile(filePath, editable.Lyrics); err != nil {
+		t.markFailed(job, err)
+		return fmt.Errorf("sync lyric file failed: %w", err)
 	}
 
 	scanMessage := "metadata updated"

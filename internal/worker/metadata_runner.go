@@ -76,13 +76,12 @@ func (r *MetadataRunner) runLeased(ctx context.Context, job *model.MetadataJob) 
 	taskCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(repository.DefaultLeaseHeartbeat)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-taskCtx.Done():
-				return
-			case <-done:
 				return
 			case <-ticker.C:
 				if err := r.repo.RenewLease(job.ID, job.LeaseOwner, repository.DefaultLeaseDuration); err != nil {
@@ -97,8 +96,8 @@ func (r *MetadataRunner) runLeased(ctx context.Context, job *model.MetadataJob) 
 	}()
 
 	err := r.task.ProcessJob(taskCtx, job)
-	close(done)
 	cancel()
+	<-done
 	if releaseErr := r.repo.ReleaseLease(job.ID, job.LeaseOwner); releaseErr != nil {
 		r.logger.Warn("failed to release metadata job lease",
 			zap.String("job_id", job.ID),
