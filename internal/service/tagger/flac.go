@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
@@ -18,60 +17,40 @@ func (t *Tagger) writeFLACTags(ctx context.Context, filePath string, metadata *m
 		return fmt.Errorf("metaflac not found, cannot write FLAC tags: %w", err)
 	}
 
-	// 先删除当前任务可能覆盖的标签，避免重复值堆积。
-	args := []string{
-		"--remove-tag=TITLE",
-		"--remove-tag=ARTIST",
-		"--remove-tag=ARTISTS",
-		"--remove-tag=ALBUMARTIST",
-		"--remove-tag=ALBUMARTISTS",
-		"--remove-tag=ALBUM",
-		"--remove-tag=TRACKNUMBER",
-		"--remove-tag=DISCNUMBER",
-		"--remove-tag=DATE",
-		"--remove-tag=YEAR",
-		"--remove-tag=GENRE",
-		"--remove-tag=COMPOSER",
-		"--remove-tag=LABEL",
-		"--remove-tag=COMMENT",
-		"--remove-tag=LYRICS",
-		"--remove-tag=LYRICS_TRANSLATED",
+	// Read only the fields needed to compare a year or fill a download
+	// fallback. All other Vorbis comments can be merged in place.
+	var show []string
+	if metadata.Year > 0 && strings.TrimSpace(metadata.Date) == "" && !metadata.ClearFields.Has("year") {
+		show = append(show, "--show-tag=DATE", "--show-tag=YEAR")
 	}
-
-	addTag := func(key, value string) {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return
+	if metadata.TitleFallback && metadata.Title != "" {
+		show = append(show, "--show-tag=TITLE")
+	}
+	if metadata.AlbumArtistFallback && metadata.AlbumArtist != "" && !metadata.ClearFields.Has("albumArtist") {
+		show = append(show, "--show-tag=ALBUMARTIST", "--show-tag=ALBUMARTISTS")
+	}
+	current := map[string]string{}
+	if len(show) != 0 {
+		out, err := exec.CommandContext(ctx, "metaflac", append(show, filePath)...).Output()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("read existing FLAC tags: %w", err)
 		}
-		args = append(args, "--set-tag="+key+"="+value)
+		for _, line := range strings.Split(string(out), "\n") {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				key = strings.ToUpper(key)
+				if current[key] == "" {
+					current[key] = strings.TrimSpace(value)
+				}
+			}
+		}
 	}
-
-	addTag("TITLE", metadata.Title)
-	addTag("ARTIST", metadata.Artist)
-	args = appendVorbisMultiValueTags(args, "ARTISTS", metadata.Artist)
-	addTag("ALBUMARTIST", metadata.AlbumArtist)
-	args = appendVorbisMultiValueTags(args, "ALBUMARTISTS", metadata.AlbumArtist)
-	addTag("ALBUM", metadata.Album)
-	if metadata.TrackNumber > 0 {
-		addTag("TRACKNUMBER", strconv.Itoa(metadata.TrackNumber))
-	}
-	if metadata.DiscNumber > 0 {
-		addTag("DISCNUMBER", strconv.Itoa(metadata.DiscNumber))
-	}
-	if metadata.Date != "" {
-		addTag("DATE", metadata.Date)
-	} else if metadata.Year > 0 {
-		addTag("DATE", strconv.Itoa(metadata.Year))
-	}
-	addTag("GENRE", metadata.Genre)
-	addTag("COMPOSER", metadata.Composer)
-	addTag("LABEL", metadata.Label)
-	addTag("COMMENT", metadata.Comment)
-	addTag("LYRICS", metadata.Lyrics)
-	addTag("LYRICS_TRANSLATED", metadata.Translation)
-
-	if err := t.runMetaflac(ctx, append(args, filePath)...); err != nil {
-		return err
+	if args := flacTagUpdates(metadata, current); len(args) != 0 {
+		if err := t.runMetaflac(ctx, append(args, filePath)...); err != nil {
+			return err
+		}
 	}
 
 	if len(metadata.CoverData) > 0 {
@@ -105,6 +84,49 @@ func (t *Tagger) writeFLACTags(ctx context.Context, filePath string, metadata *m
 		zap.Bool("has_lyrics", metadata.Lyrics != ""))
 
 	return nil
+}
+
+func flacTagUpdates(metadata *model.TrackMetadata, current map[string]string) []string {
+	var args []string
+	replace := func(key, value string) {
+		args = append(args, "--remove-tag="+key)
+		if value != "" {
+			args = append(args, "--set-tag="+key+"="+value)
+		}
+	}
+	setText := func(key, field, value string) {
+		if value, update := textUpdate(metadata, field, strings.TrimSpace(value)); update {
+			replace(key, value)
+		}
+	}
+	setArtist := func(key, field, raw string) {
+		if value, update := textUpdate(metadata, field, strings.TrimSpace(raw)); update {
+			replace(key, value)
+			replace(key+"S", "")
+			args = appendVorbisMultiValueTags(args, key+"S", value)
+		}
+	}
+	if !metadata.TitleFallback || current["TITLE"] == "" {
+		setText("TITLE", "title", metadata.Title)
+	}
+	setArtist("ARTIST", "artist", metadata.Artist)
+	if !metadata.AlbumArtistFallback || metadata.ClearFields.Has("albumArtist") || (current["ALBUMARTIST"] == "" && current["ALBUMARTISTS"] == "") {
+		setArtist("ALBUMARTIST", "albumArtist", metadata.AlbumArtist)
+	}
+	setText("ALBUM", "album", metadata.Album)
+	setText("TRACKNUMBER", "trackNumber", tagNumber(metadata.TrackNumber))
+	setText("DISCNUMBER", "discNumber", tagNumber(metadata.DiscNumber))
+	if date, update := dateUpdate(metadata, current["DATE"], current["YEAR"]); update {
+		replace("DATE", date)
+		replace("YEAR", "")
+	}
+	setText("GENRE", "genre", metadata.Genre)
+	setText("COMPOSER", "composer", metadata.Composer)
+	setText("LABEL", "label", metadata.Label)
+	setText("COMMENT", "comment", metadata.Comment)
+	setText("LYRICS", "lyrics", metadata.Lyrics)
+	setText("LYRICS_TRANSLATED", "translation", metadata.Translation)
+	return args
 }
 
 func (t *Tagger) runMetaflac(ctx context.Context, args ...string) error {

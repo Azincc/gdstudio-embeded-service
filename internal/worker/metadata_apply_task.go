@@ -60,7 +60,7 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 		return err
 	}
 
-	var editable model.EditableMetadata
+	var editable model.MetadataEdit
 	if err := json.Unmarshal([]byte(job.MetadataJSON), &editable); err != nil {
 		t.markFailed(job, err)
 		return fmt.Errorf("decode metadata json failed: %w", err)
@@ -95,20 +95,23 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 	}
 
 	trackMetadata := &model.TrackMetadata{
-		Title:       editable.Title,
-		Artist:      editable.Artist,
-		AlbumArtist: editable.AlbumArtist,
-		Album:       editable.Album,
-		TrackNumber: editable.TrackNumber,
-		DiscNumber:  editable.DiscNumber,
-		Year:        editable.Year,
-		Genre:       editable.Genre,
-		Comment:     editable.Comment,
-		Composer:    editable.Composer,
-		Label:       editable.Label,
-		Lyrics:      editable.Lyrics,
-		CoverURL:    editable.CoverURL,
-		CoverData:   coverData,
+		Title:               editable.Title,
+		Artist:              editable.Artist,
+		AlbumArtist:         editable.AlbumArtist,
+		Album:               editable.Album,
+		TrackNumber:         editable.TrackNumber,
+		DiscNumber:          editable.DiscNumber,
+		Year:                editable.Year,
+		Genre:               editable.Genre,
+		Comment:             editable.Comment,
+		Composer:            editable.Composer,
+		Label:               editable.Label,
+		Lyrics:              editable.Lyrics,
+		Translation:         editable.Translation,
+		ClearFields:         editable.ClearFields,
+		CoverURL:            editable.CoverURL,
+		CoverData:           coverData,
+		AlbumArtistFallback: !editable.SetAlbumArtist && strings.TrimSpace(editable.AlbumArtist) == strings.TrimSpace(editable.Artist),
 	}
 	t.logger.Info("writing edited metadata tags",
 		zap.String("job_id", job.ID),
@@ -132,9 +135,18 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := t.tagger.WriteLyricFile(filePath, editable.Lyrics); err != nil {
-		t.markFailed(job, err)
-		return fmt.Errorf("sync lyric file failed: %w", err)
+	// Empty Echo form fields are not a request to remove a sidecar. Keep its
+	// exact contents (it may be more complete than the embedded lyrics).
+	lyrics := editable.Lyrics
+	clearLyrics := editable.ClearFields.Has("lyrics")
+	if clearLyrics || strings.TrimSpace(lyrics) != "" {
+		if clearLyrics {
+			lyrics = ""
+		}
+		if err := t.tagger.WriteLyricFile(filePath, lyrics); err != nil {
+			t.markFailed(job, err)
+			return fmt.Errorf("sync lyric file failed: %w", err)
+		}
 	}
 
 	scanMessage := "metadata updated"
@@ -143,16 +155,11 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 			return fmt.Errorf("update metadata job status failed: %w", err)
 		}
 
-		if err := t.naviClient.StartScanContext(ctx); err != nil {
-			t.logger.Warn("navidrome scan start failed",
+		if err := t.naviClient.ScanAfterChange(ctx, t.cfg.Worker.ScanTimeout); err != nil {
+			t.logger.Warn("navidrome scan failed",
 				zap.String("job_id", job.ID),
 				zap.Error(err))
-			scanMessage = "metadata updated, scan trigger failed"
-		} else if err := t.naviClient.WaitForScanContext(ctx, t.cfg.Worker.ScanTimeout); err != nil {
-			t.logger.Warn("navidrome scan wait failed",
-				zap.String("job_id", job.ID),
-				zap.Error(err))
-			scanMessage = "metadata updated, scan wait failed"
+			scanMessage = "metadata updated, scan failed"
 		}
 	}
 	if err := ctx.Err(); err != nil {

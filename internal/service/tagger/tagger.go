@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/azin/gdstudio-embed-service/internal/model"
@@ -23,7 +24,39 @@ func NewTagger(logger *zap.Logger) *Tagger {
 	}
 }
 
-// WriteTags 写入标签
+// A field update distinguishes replacing, explicitly clearing ("", true), and
+// leaving intact ("", false). Never reconstruct untouched fields from the
+// display model: tags may contain multiple languages, descriptors or values.
+func textUpdate(metadata *model.TrackMetadata, field, value string) (string, bool) {
+	if metadata.ClearFields.Has(field) {
+		return "", true
+	}
+	return value, strings.TrimSpace(value) != ""
+}
+
+func tagNumber(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+// A year-only form value must not replace an existing date in that year.
+func dateUpdate(metadata *model.TrackMetadata, current ...string) (string, bool) {
+	if metadata.ClearFields.Has("year") {
+		return "", true
+	}
+	if date := strings.TrimSpace(metadata.Date); date != "" {
+		return date, true
+	}
+	if metadata.Year <= 0 || metadata.Year == model.RecordingYear(current...) {
+		return "", false
+	}
+	return tagNumber(metadata.Year), true
+}
+
+// WriteTags merges supplied metadata into the file. Empty or zero fields without
+// an explicit clear are not writes; this is also the default for download jobs.
 func (t *Tagger) WriteTags(filePath string, metadata *model.TrackMetadata) error {
 	return t.WriteTagsContext(context.Background(), filePath, metadata)
 }

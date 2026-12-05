@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gabriel-vasile/mimetype"
 )
 
 type transport struct {
@@ -90,6 +92,9 @@ func publicIP(ip netip.Addr) bool {
 	return true
 }
 
+// ErrInvalidCover means the CDN supplied an unusable response body, not a transport error.
+var ErrInvalidCover = errors.New("invalid cover image")
+
 func DownloadCover(ctx context.Context, client *http.Client, rawURL, referer string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -115,7 +120,12 @@ func DownloadCover(ctx context.Context, client *http.Client, rawURL, referer str
 		return nil, err
 	}
 	if len(data) == 0 || len(data) > maxBytes {
-		return nil, errors.New("cover is empty or exceeds 32 MiB")
+		return nil, fmt.Errorf("%w: empty or exceeds 32 MiB", ErrInvalidCover)
+	}
+	// Some CDNs serve HTML error pages with HTTP 200, even with an image
+	// Content-Type. Reject them here so optional artwork cannot fail tagging.
+	if mime := mimetype.Detect(data).String(); !strings.HasPrefix(mime, "image/") {
+		return nil, fmt.Errorf("%w: response body is %s", ErrInvalidCover, mime)
 	}
 	return data, nil
 }

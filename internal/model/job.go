@@ -80,7 +80,11 @@ type TrackMetadata struct {
 	CoverURL    string
 	CoverData   []byte
 	Lyrics      string
-	Translation string // 翻译歌词
+	Translation string              // 翻译歌词
+	ClearFields MetadataClearFields // nil for downloads: merge supplied values only
+	// Locally derived download defaults only fill missing source tags.
+	TitleFallback       bool
+	AlbumArtistFallback bool
 }
 
 // JobStatus 任务状态常量

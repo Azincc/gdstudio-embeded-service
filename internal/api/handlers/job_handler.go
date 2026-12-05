@@ -128,7 +128,7 @@ func (h *JobHandler) Create(c *gin.Context) {
 	}
 
 	if replacedID != "" {
-		h.removeDownloadParts(replacedID)
+		h.removeJobWorkDir(replacedID)
 	}
 	if job.ID != candidate.ID {
 		c.JSON(http.StatusOK, CreateJobResponse{
@@ -270,7 +270,7 @@ func (h *JobHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete job"})
 		return
 	}
-	h.removeDownloadParts(jobID)
+	h.removeJobWorkDir(jobID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "job deleted successfully",
@@ -299,7 +299,7 @@ func (h *JobHandler) BatchDelete(c *gin.Context) {
 			h.logger.Warn("batch delete: failed to delete job", zap.String("job_id", id), zap.Error(err))
 			failed++
 		} else {
-			h.removeDownloadParts(id)
+			h.removeJobWorkDir(id)
 			deleted++
 		}
 	}
@@ -309,6 +309,12 @@ func (h *JobHandler) BatchDelete(c *gin.Context) {
 		"failed":  failed,
 		"message": fmt.Sprintf("deleted %d jobs, %d failed", deleted, failed),
 	})
+}
+
+func (h *JobHandler) removeJobWorkDir(id string) {
+	if err := worker.RemoveJobWorkDir(h.cfg.Storage.WorkDir, id); err != nil {
+		h.logger.Warn("could not remove retired job directory", zap.String("job_id", id), zap.Error(err))
+	}
 }
 
 func (h *JobHandler) removeDownloadParts(id string) {

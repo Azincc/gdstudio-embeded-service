@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -105,6 +106,53 @@ func TestDownloadAudioResumesAndValidatesRange(t *testing.T) {
 				t.Fatalf("unexpected final counters %v", last)
 			}
 		})
+	}
+}
+
+func TestRemoveRetiredJobWorkDir(t *testing.T) {
+	root, library := t.TempDir(), t.TempDir()
+	const id = "retired-job"
+	jobDir := filepath.Join(root, id)
+	if err := os.Mkdir(jobDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"audio.mp3", "audio.lrc", "audio.ogg.part", "audio.ogg.part.json"} {
+		if err := os.WriteFile(filepath.Join(jobDir, name), []byte("temporary"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(library, "song.mp3")
+	if err := os.WriteFile(keep, []byte("in library"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, badID := range []string{"", ".", "..", filepath.Join("..", "other"), library} {
+		if err := RemoveJobWorkDir(root, badID); err == nil {
+			t.Fatalf("accepted non-job path %q", badID)
+		}
+	}
+	if err := RemoveJobWorkDir("", id); err == nil {
+		t.Fatal("accepted missing work root")
+	}
+	// Links may require special privileges on Windows. Where available,
+	// exercise both an impostor root and a link inside a legitimate job.
+	if err := os.Symlink(library, filepath.Join(root, "link")); err == nil {
+		if err := RemoveJobWorkDir(root, "link"); err == nil {
+			t.Fatal("accepted a symlink as the job directory")
+		}
+		if err := os.Symlink(library, filepath.Join(jobDir, "linked-library")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := RemoveJobWorkDir(root, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(jobDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired job still on disk: %v", err)
+	}
+	if b, err := os.ReadFile(keep); err != nil || string(b) != "in library" {
+		t.Fatalf("library file changed: %q, %v", b, err)
 	}
 }
 

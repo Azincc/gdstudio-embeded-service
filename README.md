@@ -79,7 +79,7 @@ docker-compose logs -f embed-service
 
 任务按实际容器入库。MP3 和 FLAC 支持写入内嵌标签。M4A 和 OGG 保留原音频，获取到的歌词写入同名 `.lrc` 文件。上游搜索没有匹配时，下载任务沿用提交的曲目信息。目标文件重名时，新音频及其歌词文件名会加上任务 ID。若该名称也已占用，任务会报错并保留已有文件。
 
-Worker 分别领取下载任务、待写标签和移动的任务、待扫描的任务。三类任务各自的并发上限都是 `worker.max_concurrent`。Navidrome 扫描期间，后续曲目仍可写入曲库。
+下载与标签写入、移库可以并行，各自的并发上限为 `worker.max_concurrent`。每个 Worker 串行处理 Navidrome 全库扫描；扫描期间仍可写入新曲目，这些曲目会在后续扫描中处理。音频已写入音乐目录但扫描超时或失败时，不必重新下载：任务 `message` 会注明扫描未确认，可在 Navidrome 中手动重扫。音源没有提供的可选标签会保留；封面地址返回 HTML 等非图片内容时，会跳过封面而不影响音频入库。
 
 下载任务保存在 SQLite 中，超过 50 条的历史记录也可按页查看。管理台每页显示 20 条，同一浏览器会记住上次打开的页面、任务状态筛选和页码。切换筛选会从第一页开始，删除记录导致原页消失时会回到最后一个有效页。
 
@@ -167,7 +167,7 @@ X-API-Key: your-api-key
 }
 ```
 
-再次提交相同幂等键时，失败或已取消的任务会被替换，新任务返回新的 `job_id` 并重新排队。已完成的任务需要传入 `"force": true` 才会重新下载。对活动任务（含已暂停）重复提交会返回原任务的 `job_id`、`status` 和 `"existing": true`。
+再次提交相同幂等键时，失败或已取消的任务会被替换，新任务返回新的 `job_id` 并重新排队。被替换任务的私有工作目录会清理，包括已下载但尚未入库的完整音频；不会删除已发布的曲库文件。若要保留失败任务的原 ID 和下载断点，请使用 `POST /v1/jobs/{job_id}/retry`。已完成的任务需要传入 `"force": true` 才会重新下载。对活动任务（含已暂停）重复提交会返回原任务的 `job_id`、`status` 和 `"existing": true`。
 
 ### 查询任务状态
 
@@ -187,6 +187,14 @@ X-API-Key: your-api-key
 ### 元数据候选任务
 
 Echoes 直接向 GDStudio 查询候选。使用异步接口的客户端可通过 `POST /v1/metadata/candidates/jobs` 提交任务，并通过 `GET /v1/metadata/candidates/jobs/{id}` 查询结果。API 将任务写入 SQLite，Worker 领取并执行。只运行 API 时，新任务会保持排队，启动 Worker 后继续处理。
+
+### 编辑现有文件的元数据
+
+`POST /v1/metadata/apply` 仍需传入歌曲路径和非空的 `metadata.title`、`metadata.artist`。为兼容未读取全部文件标签的客户端，可选字段省略、传空字符串或数字零时，默认保留原标签。例如，只改标题不会删除嵌入歌词、译词或同名 `.lrc`。
+
+旧版 Echoes 会把曲目艺术家填入 `albumArtist`。若两者相同，服务默认只补全缺失的专辑艺术家，不覆盖合辑已有的值；要显式将专辑艺术家改为曲目艺术家，请同时传 `"setAlbumArtist": true`。
+
+若用户明确要清除歌词，请在 `metadata` 中加入 `"clearFields": ["lyrics"]`；这会同时清除嵌入歌词和同名 `.lrc`，但不会删除译词。`clearFields` 支持 `album`、`albumArtist`、`trackNumber`、`discNumber`、`year`、`genre`、`lyrics`、`translation`、`comment`、`composer` 和 `label`。清空指令优先于同次请求中的字段值；未知字段返回 HTTP 400。
 
 ### 健康检查
 

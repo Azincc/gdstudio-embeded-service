@@ -1,6 +1,10 @@
 package model
 
 import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -51,6 +55,53 @@ type EditableMetadata struct {
 	Comment     string `json:"comment"`
 	Composer    string `json:"composer"`
 	Label       string `json:"label"`
+}
+
+// MetadataEdit is the metadata object of an apply request and its queued job.
+// Older Echo clients send default values even for fields they have never read.
+// Blank strings and non-positive numbers therefore mean "leave unchanged".
+// clearFields lists optional fields to remove; clearing takes precedence over a
+// supplied value. Lyrics includes the .lrc sidecar, but not the translation.
+// Title and artist remain required, and a missing cover never removes artwork.
+// Keep write intent out of candidate responses.
+type MetadataEdit struct {
+	EditableMetadata
+	Translation string              `json:"translation,omitempty"`
+	ClearFields MetadataClearFields `json:"clearFields,omitempty"`
+	// Echo's Song form copies artist into albumArtist without reading it.
+	// Set this to intentionally replace an existing album artist with artist.
+	SetAlbumArtist bool `json:"setAlbumArtist,omitempty"`
+}
+
+type MetadataClearFields []string
+
+func (fields MetadataClearFields) Has(field string) bool { return slices.Contains(fields, field) }
+
+func (fields MetadataClearFields) Validate() error {
+	for _, field := range fields {
+		switch field {
+		case "album", "albumArtist", "trackNumber", "discNumber", "year", "genre", "lyrics", "translation", "comment", "composer", "label":
+		default:
+			return fmt.Errorf("unsupported metadata.clearFields entry: %q", field)
+		}
+	}
+	return nil
+}
+
+// RecordingYear returns the leading year of a recording date (YYYY, YYYY-MM,
+// or a full date/timestamp). Never interpret a track number or arbitrary text
+// as a year. When an invalid DATE is followed by a valid YEAR, use the latter.
+func RecordingYear(dates ...string) int {
+	for _, date := range dates {
+		date = strings.TrimSpace(date)
+		if len(date) < 4 || (len(date) > 4 && date[4] != '-' && date[4] != '/') {
+			continue
+		}
+		if year, err := strconv.ParseUint(date[:4], 10, 16); err == nil && year != 0 {
+			return int(year)
+		}
+	}
+	return 0
 }
 
 func (r SongMetadataReference) ToEditableMetadata() EditableMetadata {

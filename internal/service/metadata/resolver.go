@@ -470,7 +470,7 @@ func readMP3Metadata(path string) (model.EditableMetadata, error) {
 		AlbumArtist: tag.GetTextFrame(tag.CommonID("Band/Orchestra/Accompaniment")).Text,
 		TrackNumber: parseTagNumber(tag.GetTextFrame(tag.CommonID("Track number/Position in set")).Text),
 		DiscNumber:  parseTagNumber(tag.GetTextFrame(tag.CommonID("Part of a set")).Text),
-		Year:        parseTagNumber(tag.Year()),
+		Year:        model.RecordingYear(tag.GetTextFrame("TDRC").Text, tag.GetTextFrame("TYER").Text),
 		Genre:       tag.Genre(),
 		Lyrics:      lyrics,
 		Comment:     comment,
@@ -495,6 +495,10 @@ func readFLACMetadata(path string) (model.EditableMetadata, error) {
 		return model.EditableMetadata{}, err
 	}
 
+	return metadataFromFLACTags(values), nil
+}
+
+func metadataFromFLACTags(values map[string]string) model.EditableMetadata {
 	return model.EditableMetadata{
 		Title:       values["TITLE"],
 		Artist:      firstNonEmpty(values["ARTIST"], values["ARTISTS"]),
@@ -502,13 +506,13 @@ func readFLACMetadata(path string) (model.EditableMetadata, error) {
 		AlbumArtist: firstNonEmpty(values["ALBUMARTIST"], values["ALBUMARTISTS"]),
 		TrackNumber: parseTagNumber(values["TRACKNUMBER"]),
 		DiscNumber:  parseTagNumber(values["DISCNUMBER"]),
-		Year:        parseTagNumber(firstNonEmpty(values["DATE"], values["YEAR"])),
+		Year:        model.RecordingYear(values["DATE"], values["YEAR"]),
 		Genre:       values["GENRE"],
 		Lyrics:      values["LYRICS"],
 		Comment:     values["COMMENT"],
 		Composer:    values["COMPOSER"],
 		Label:       values["LABEL"],
-	}, nil
+	}
 }
 
 func parseTagNumber(raw string) int {

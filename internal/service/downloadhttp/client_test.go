@@ -1,7 +1,11 @@
 package downloadhttp
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/netip"
@@ -48,6 +52,36 @@ func TestValidateDownloadDestinations(t *testing.T) {
 	_, err := client.Get("http://localhost:0")
 	if err == nil || !strings.Contains(err.Error(), "not publicly routable") {
 		t.Fatalf("expected rejection at connect time, got %v", err)
+	}
+}
+
+func TestDownloadCoverChecksBodyInsteadOfTrustingHeaders(t *testing.T) {
+	var picture bytes.Buffer
+	if err := png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, contentType string
+		data              []byte
+		valid             bool
+	}{
+		{"HTML error with image header", "image/jpeg", []byte("<!doctype html><title>CDN unavailable</title>"), false},
+		{"real image with generic header", "application/octet-stream", picture.Bytes(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{Request: req, StatusCode: http.StatusOK,
+					Header: http.Header{"Content-Type": {tc.contentType}}, Body: io.NopCloser(bytes.NewReader(tc.data))}, nil
+			})}
+			got, err := DownloadCover(context.Background(), client, "https://covers.example/cover", "")
+			if tc.valid {
+				if err != nil || !bytes.Equal(got, tc.data) {
+					t.Fatalf("expected original image, got %d bytes, err=%v", len(got), err)
+				}
+			} else if !errors.Is(err, ErrInvalidCover) || got != nil {
+				t.Fatalf("invalid optional artwork was handed to the tagger: %d bytes, err=%v", len(got), err)
+			}
+		})
 	}
 }
 

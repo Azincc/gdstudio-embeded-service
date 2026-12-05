@@ -207,7 +207,10 @@ type blockedPostTask struct {
 }
 
 func (t *blockedPostTask) processPostProcess(ctx context.Context, payload *DownloadPayload, _ bool) error {
-	t.started <- payload.LeaseOwner
+	select {
+	case t.started <- payload.LeaseOwner:
+	case <-ctx.Done():
+	}
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -237,5 +240,52 @@ func TestRunnerCanTagWhileScanIsBlockedWithOneSlot(t *testing.T) {
 	}
 	if len(owners) != 2 {
 		t.Fatalf("post-processors shared a lease owner: %v", owners)
+	}
+}
+
+func TestRunnerUsesOneScanConsumerAcrossDownloadSlots(t *testing.T) {
+	const slots = 4
+	repo := &fakeRunnerRepo{}
+	for i := 0; i < slots; i++ {
+		repo.enqueuePost(&model.Job{Status: model.JobStatusScanning})
+		repo.enqueuePost(&model.Job{Status: model.JobStatusTagging})
+	}
+	task := &blockedPostTask{started: make(chan string, slots*2)}
+	r := &Runner{repo: repo, task: task, logger: zap.NewNop(), concurrency: slots, pollInterval: time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+	defer func() { cancel(); <-done }()
+
+	// All five consumers must progress even though every claimed job blocks.
+	// Multiple scan consumers can neither take the place of the file workers
+	// nor claim the remainder of the scan queue while one scan is in flight.
+	drained := map[string]bool{}
+	for range slots + 1 {
+		select {
+		case owner := <-task.started:
+			drained[owner] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("file workers did not progress alongside the scanner")
+		}
+	}
+	cancel()
+	<-done
+	for len(task.started) > 0 {
+		drained[<-task.started] = true
+	}
+	if !drained["-scanning-1"] || len(drained) != slots+1 {
+		t.Fatalf("expected four file consumers and one scan consumer, got %v", drained)
+	}
+	if len(repo.post) != slots-1 {
+		t.Fatalf("expected three unclaimed scans, got %v", repo.post)
+	}
+	for _, job := range repo.post {
+		if job.Status != model.JobStatusScanning {
+			t.Fatalf("a file worker was displaced by a scan worker, remaining job: %+v", job)
+		}
 	}
 }

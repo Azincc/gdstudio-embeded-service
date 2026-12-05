@@ -58,7 +58,29 @@ func TestMP3TagReplacementAndClearing(t *testing.T) {
 	}
 	tag.Close()
 
-	if err := writer.WriteTags(path, &model.TrackMetadata{Title: "Title", Artist: "Artist"}); err != nil {
+	// A sparse download only knows the title and the first track artist;
+	// neither the fallback album artist nor absent enrichment may replace
+	// the source's richer ID3 frames.
+	if err := writer.WriteTags(path, &model.TrackMetadata{
+		Title: "Downloaded title", AlbumArtist: "Artist", AlbumArtistFallback: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tag = open()
+	for id, want := range map[string]string{"TIT2": "Downloaded title", "TPE2": "Album Artist", "TRCK": "7", "TPOS": "2", "TCON": "Rock", "TCOM": "Composer", "TPUB": "Label", "TYER": "2024"} {
+		if got := tag.GetTextFrame(id).Text; got != want {
+			t.Errorf("merged %s = %q; want %q", id, got, want)
+		}
+	}
+	if len(tag.GetFrames("COMM")) != 1 || len(tag.GetFrames("USLT")) != 1 || len(tag.GetFrames("TXXX")) != 2 {
+		t.Errorf("partial write lost source comment, lyrics or translation")
+	}
+	tag.Close()
+
+	if err := writer.WriteTags(path, &model.TrackMetadata{
+		Title: "Title", Artist: "Artist",
+		ClearFields: model.MetadataClearFields{"album", "albumArtist", "trackNumber", "discNumber", "year", "genre", "composer", "label", "comment", "lyrics", "translation"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	tag = open()

@@ -284,21 +284,40 @@ func finishTransfer(part, dest string, size int64, progress transferProgress) (i
 	return size, nil
 }
 
-// RemoveDownloadParts clears only this job's unfinished HTTP transfers.
-func RemoveDownloadParts(workDir, jobID string) error {
-	if !filepath.IsLocal(jobID) || filepath.Base(jobID) != jobID || jobID == "." {
-		return errors.New("invalid download job directory")
+// An empty result means the private work directory has already been removed.
+func existingJobWorkDir(workDir, jobID string) (string, error) {
+	if strings.TrimSpace(workDir) == "" || !filepath.IsLocal(jobID) || filepath.Base(jobID) != jobID || jobID == "." {
+		return "", errors.New("invalid download job directory")
 	}
 	dir := filepath.Join(workDir, jobID)
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("invalid download job directory")
+	}
+	return dir, nil
+}
+
+// RemoveJobWorkDir is for retired job IDs only. Never use Job.FilePath here:
+// after publication it points to the user's music, not to disposable work.
+func RemoveJobWorkDir(workDir, jobID string) error {
+	dir, err := existingJobWorkDir(workDir, jobID)
+	if err != nil || dir == "" {
 		return err
 	}
-	if !info.IsDir() {
-		return errors.New("invalid download job directory")
+	return os.RemoveAll(dir)
+}
+
+// RemoveDownloadParts clears only this job's unfinished HTTP transfers.
+func RemoveDownloadParts(workDir, jobID string) error {
+	dir, err := existingJobWorkDir(workDir, jobID)
+	if err != nil || dir == "" {
+		return err
 	}
 	for _, name := range []string{"audio.mp3.part", "audio.flac.part", "audio.m4a.part", "audio.ogg.part"} {
 		for _, suffix := range []string{"", ".json"} {

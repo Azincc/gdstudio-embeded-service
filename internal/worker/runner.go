@@ -66,7 +66,7 @@ func NewRunner(
 func (r *Runner) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for i := 0; i < r.concurrency; i++ {
-		wg.Add(3)
+		wg.Add(2)
 		go func(slot int) {
 			defer wg.Done()
 			r.loop(ctx, slot+1)
@@ -75,11 +75,14 @@ func (r *Runner) Run(ctx context.Context) {
 			defer wg.Done()
 			r.postProcessLoop(ctx, slot+1, []string{model.JobStatusTagging, model.JobStatusMoving})
 		}(i)
-		go func(slot int) {
-			defer wg.Done()
-			r.postProcessLoop(ctx, slot+1, []string{model.JobStatusScanning})
-		}(i)
 	}
+	// Navidrome has one scanner for the entire library. Leave later publications
+	// in the durable scanning queue instead of claiming one per download slot.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.postProcessLoop(ctx, 1, []string{model.JobStatusScanning})
+	}()
 
 	<-ctx.Done()
 	wg.Wait()

@@ -45,7 +45,7 @@ type MetadataApplyRequest struct {
 		Path      string `json:"path"`
 		LibraryID string `json:"libraryId"`
 	} `json:"song" binding:"required"`
-	Metadata model.EditableMetadata `json:"metadata" binding:"required"`
+	Metadata model.MetadataEdit `json:"metadata" binding:"required"`
 }
 
 func (h *MetadataHandler) Candidates(c *gin.Context) {
@@ -168,6 +168,10 @@ func (h *MetadataHandler) Apply(c *gin.Context) {
 		return
 	}
 
+	if err := req.Metadata.ClearFields.Validate(); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err := h.resolver.ValidateCoverURL(req.Metadata.CoverURL); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

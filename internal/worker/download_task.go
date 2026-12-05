@@ -13,6 +13,7 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"github.com/azin/gdstudio-embed-service/internal/repository"
+	"github.com/azin/gdstudio-embed-service/internal/service/downloadhttp"
 	"github.com/azin/gdstudio-embed-service/internal/service/gdstudio"
 	"github.com/azin/gdstudio-embed-service/internal/service/navidrome"
 	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
@@ -451,10 +452,6 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 		coverID = firstNonEmptyString(gdMeta.PicID, coverID)
 		lyricID = firstNonEmptyString(gdMeta.LyricID, lyricID)
 	}
-	if job.Title == "" {
-		job.Title = payload.TrackID
-	}
-
 	ext := strings.ToLower(filepath.Ext(job.FilePath))
 	writeEmbeddedTags := ext == ".mp3" || ext == ".flac"
 	if writeEmbeddedTags && coverID != "" {
@@ -481,7 +478,7 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 				}
 				coverData = data
 				return nil
-			}, isNotFoundError)
+			}, func(err error) bool { return errors.Is(err, downloadhttp.ErrInvalidCover) || isNotFoundError(err) })
 			if dlErr != nil {
 				t.logger.Warn("gdstudio cover download failed",
 					zap.String("source", payload.Source),
@@ -525,7 +522,7 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 
 	// 构建元数据
 	metadata := &model.TrackMetadata{
-		Title:       job.Title,
+		Title:       firstNonEmptyString(job.Title, payload.TrackID),
 		Artist:      job.Artist,
 		AlbumArtist: albumArtist,
 		Album:       job.Album,
@@ -535,6 +532,9 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 		CoverData:   coverData,
 		Lyrics:      lyrics,
 		Translation: translation,
+		// Path-building fallbacks must never overwrite real tags from the source.
+		TitleFallback:       strings.TrimSpace(job.Title) == "",
+		AlbumArtistFallback: true,
 	}
 	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
 		return fmt.Errorf("failed to persist enriched metadata: %w", err)
@@ -552,8 +552,8 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 		}
 	}
 
-	// 写入 .lrc 文件
-	if lyrics != "" {
+	// A blank provider response is not an instruction to remove a sidecar.
+	if strings.TrimSpace(lyrics) != "" {
 		if err := t.tagger.WriteLyricFile(job.FilePath, lyrics); err != nil {
 			t.logger.Warn("failed to write lyric file", zap.Error(err))
 		}
@@ -668,20 +668,15 @@ func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *Download
 func (t *DownloadTask) stageScanning(ctx context.Context, payload *DownloadPayload) error {
 	t.logger.Info("triggering navidrome scan", zap.String("job_id", payload.JobID))
 
-	scanCtx, cancel := context.WithTimeout(ctx, t.cfg.Worker.ScanTimeout)
-	defer cancel()
-	if err := t.naviClient.StartScanContext(scanCtx); err != nil {
-		t.logger.Warn("failed to start scan", zap.Error(err))
-		// 非致命错误
-		return nil
+	if err := t.naviClient.ScanAfterChange(ctx, t.cfg.Worker.ScanTimeout); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The file is already published. Report an unconfirmed scan without
+		// making the user retry the download or exposing the authenticated URL.
+		t.logger.Warn("navidrome scan not confirmed", zap.String("job_id", payload.JobID), zap.Error(err))
+		return t.repo.UpdateStatus(payload.JobID, payload.LeaseOwner, model.JobStatusScanning, "file published, navidrome scan not confirmed")
 	}
-
-	// 等待扫描完成（带超时）
-	if err := t.naviClient.WaitForScanContext(scanCtx, t.cfg.Worker.ScanTimeout); err != nil {
-		t.logger.Warn("scan wait failed", zap.Error(err))
-		// 非致命错误
-	}
-
 	return nil
 }
 
