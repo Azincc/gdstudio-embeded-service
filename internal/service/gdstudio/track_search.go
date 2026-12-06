@@ -30,10 +30,12 @@ type SearchTrack struct {
 type TrackSearchResult struct {
 	Tracks   []SearchTrack `json:"tracks"`
 	Provider string        `json:"provider"`
+	Type     string        `json:"type"`
+	HasMore  bool          `json:"has_more"`
 }
 
 // SearchExternalTracks returns one provider's page in its original order.
-func (c *Client) SearchExternalTracks(ctx context.Context, source, query string, page, limit int) (*TrackSearchResult, error) {
+func (c *Client) SearchExternalTracks(ctx context.Context, source, query, kind string, page, limit int) (*TrackSearchResult, error) {
 	providers, err := c.providerOrder(ctx, source)
 	if err != nil {
 		return nil, err
@@ -44,17 +46,23 @@ func (c *Client) SearchExternalTracks(ctx context.Context, source, query string,
 		// A stalled primary must leave enough time for the other provider.
 		attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
 		var tracks []SearchTrack
-		if provider == config.DownloadProviderNeteaseEnhanced {
-			tracks, err = c.searchEnhanced(attempt, query, page, limit)
+		var hasMore bool
+		if kind == "album" {
+			tracks, hasMore, err = c.searchAlbumPage(attempt, provider, source, query, page, limit)
 		} else {
-			tracks, err = c.searchGD(attempt, source, query, page, limit)
+			if provider == config.DownloadProviderNeteaseEnhanced {
+				tracks, err = c.searchEnhanced(attempt, query, page, limit)
+			} else {
+				tracks, err = c.searchGD(attempt, source, query, page, limit)
+			}
+			hasMore = len(tracks) >= limit
 		}
 		cancel()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if err == nil {
-			result := &TrackSearchResult{Tracks: tracks, Provider: provider}
+			result := &TrackSearchResult{Tracks: tracks, Provider: provider, Type: kind, HasMore: hasMore}
 			// GD sometimes reports an outage as an empty first page. A backup
 			// may still have matches. Empty subsequent pages end pagination.
 			if provider == config.DownloadProviderGDStudio && page == 1 && len(tracks) == 0 && i+1 < len(providers) {
@@ -130,6 +138,10 @@ func (c *Client) searchEnhanced(ctx context.Context, query string, page, limit i
 	if rows == nil && (body.Result.SongCount == nil || *body.Result.SongCount > offset) {
 		return nil, errors.New("enhanced search response is missing tracks")
 	}
+	return enhancedSearchTracks(rows)
+}
+
+func enhancedSearchTracks(rows []neteaseTrack) ([]SearchTrack, error) {
 	tracks := make([]SearchTrack, 0, len(rows))
 	for _, row := range rows {
 		if row.ID == "" {

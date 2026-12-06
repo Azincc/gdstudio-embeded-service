@@ -64,7 +64,7 @@ func TestExternalTrackSearchOrderAndPagination(t *testing.T) {
 			defer server.Close()
 			client := NewClient(&config.GDStudioConfig{BaseURL: server.URL}, zap.NewNop(), "test")
 			client.ConfigureDownloadProviders(server.URL, func(context.Context) (string, error) { return tc.first, nil })
-			result, err := client.SearchExternalTracks(context.Background(), tc.source, keyword, tc.page, limit)
+			result, err := client.SearchExternalTracks(context.Background(), tc.source, keyword, "song", tc.page, limit)
 			if !slices.Equal(tc.order, order) {
 				t.Fatalf("expected order %v, got %v", tc.order, order)
 			}

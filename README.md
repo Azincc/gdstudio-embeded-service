@@ -187,9 +187,11 @@ X-API-Key: your-api-key
 
 使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。重试接口默认使用当前档位，传入 `{"lower_quality":true}` 可降一档。可同时传入列表里的 `retry_count`，避免对已重新排队的任务重复降档。
 
-### 搜索网易云歌曲
+### 搜索网易云歌曲和专辑曲目
 
 `GET /v1/external-tracks?source=netease&query=原神&page=1&limit=20` 使用同一 `X-API-Key`。响应中的 `tracks` 是当前页的歌曲，`provider` 表示实际返回结果的接口。首页的页码为 1。
+
+查询专辑时加上 `type=album`，例如 `/v1/external-tracks?source=netease&type=album&query=Genshin&page=1&limit=30`。接口返回匹配专辑的曲目，顺序沿用专辑详情。使用 `has_more` 判断是否继续读取下一页。
 
 ### 网易云歌单
 
