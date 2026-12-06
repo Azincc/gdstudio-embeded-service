@@ -591,11 +591,7 @@ func (t *DownloadTask) stageMoving(ctx context.Context, payload *DownloadPayload
 		if _, err := regularMoveFile(source); err != nil {
 			return err
 		}
-		owned, err := ownsPreparedMove(source, job.ID)
-		if err != nil || !owned {
-			return err
-		}
-		return (&libraryMove{readyDir: moveDirectory(source), jobID: job.ID}).releaseStaging()
+		return t.cleanupCommittedMove(payload, source, &libraryMove{readyDir: moveDirectory(source), jobID: job.ID})
 	}
 	resumeAlternate, err := ownsPreparedMove(alternate, job.ID)
 	if err != nil {
@@ -612,15 +608,44 @@ func (t *DownloadTask) stageMoving(ctx context.Context, payload *DownloadPayload
 	if err != nil {
 		return fmt.Errorf("publish library files: %w", err)
 	}
-	job.FilePath = target
-	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
-		return err
-	}
-	if err := move.cleanup(); err != nil {
+	if err := t.cleanupCommittedMove(payload, target, move); err != nil {
 		t.logger.Warn("failed to clean committed move", zap.String("job_id", job.ID), zap.Error(err))
 	}
 	t.logger.Info("file moved", zap.String("path", target))
 	return nil
+}
+
+// Cleanup can race a retry, a second worker or a new reservation for the same
+// filename. Re-read the manifest and the persisted path under the writer lock.
+func (t *DownloadTask) cleanupCommittedMove(payload *DownloadPayload, target string, move *libraryMove) error {
+	return t.repo.WithMoveLock(func(repo *repository.JobRepository) error {
+		owned, err := ownsPreparedMove(target, payload.JobID)
+		if err != nil || !owned {
+			return err
+		}
+		job, err := repo.FindByID(payload.JobID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if retiredMoveOwner(job) {
+			return move.releaseStaging()
+		}
+		if job.FilePath != target || job.LeaseOwner != payload.LeaseOwner || job.Status != model.JobStatusMoving {
+			return nil
+		}
+		if len(move.files) > 0 {
+			// Older jobs can retain a library path after the operator moves the
+			// mount. Only files inside the private download directory are disposable.
+			work, err := existingJobWorkDir(t.cfg.Storage.WorkDir, job.ID)
+			if err != nil {
+				return err
+			}
+			if work != "" && filepath.Dir(move.files[0].source) == work {
+				return move.cleanup()
+			}
+		}
+		return move.releaseStaging()
+	})
 }
 
 func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *DownloadPayload, source, target string) (*libraryMove, error) {
@@ -644,9 +669,15 @@ func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *Download
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			if retiredMoveOwner(owner) {
-				reclaimed = staged.discardUnpublished()
+			if !retiredMoveOwner(owner) {
+				return nil
 			}
+			// Final tracks and sidecars are outside the reservation. A retired
+			// job cannot finish publishing a partial set under its old lease.
+			if err := staged.releaseStaging(); err != nil {
+				return err
+			}
+			reclaimed = true
 			return nil
 		})
 		if reclaimErr != nil {
@@ -673,16 +704,29 @@ func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *Download
 				return err
 			}
 			if owned {
-				move.discardUnpublished()
+				if err := move.releaseStaging(); err != nil {
+					return errors.Join(repository.ErrLeaseLost, err)
+				}
 			}
 			return repository.ErrLeaseLost
 		}
-		if job.LeaseOwner != payload.LeaseOwner || job.Status != model.JobStatusMoving {
+		if job.LeaseOwner != payload.LeaseOwner || job.Status != model.JobStatusMoving || filepath.Clean(job.FilePath) != source {
+			return repository.ErrLeaseLost
+		}
+		owned, err := ownsPreparedMove(target, payload.JobID)
+		if err != nil {
+			return err
+		}
+		if !owned {
 			return repository.ErrLeaseLost
 		}
 		err = verifyErr
 		if err == nil {
 			err = move.publish(ctx, pending)
+		}
+		if err == nil {
+			job.FilePath = target
+			return repo.UpdateLeased(job, payload.LeaseOwner)
 		}
 		if errors.Is(err, os.ErrExist) && move.discardUnpublished() {
 			move.prepared = false

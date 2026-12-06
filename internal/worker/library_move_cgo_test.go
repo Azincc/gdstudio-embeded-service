@@ -32,7 +32,12 @@ func TestMovingCollisionStoresAlternateAndReclaimsIt(t *testing.T) {
 	}
 	task := &DownloadTask{repo: repository.NewJobRepository(db), logger: zap.NewNop(), cfg: &config.Config{}}
 	task.cfg.Storage.MusicDir = t.TempDir()
-	source := filepath.Join(t.TempDir(), "audio.mp3")
+	task.cfg.Storage.WorkDir = t.TempDir()
+	dir := filepath.Join(task.cfg.Storage.WorkDir, "job-id")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "audio.mp3")
 	job := &model.Job{ID: "job-id", IdempotencyKey: "key", FilePath: source, Title: "Song", Status: model.JobStatusMoving, LeaseOwner: "worker"}
 	if err := task.repo.Create(job); err != nil {
 		t.Fatal(err)
@@ -110,12 +115,41 @@ func TestCancelledAndOrphanedMovesReleaseThePreferredName(t *testing.T) {
 	if err := orphan.prepare(ctx); err != nil {
 		t.Fatal(err)
 	}
-	active := &model.Job{ID: "current", IdempotencyKey: "current", Status: model.JobStatusMoving, LeaseOwner: "worker"}
+	active := &model.Job{ID: "current", IdempotencyKey: "current", FilePath: source, Status: model.JobStatusMoving, LeaseOwner: "worker"}
 	if err := task.repo.Create(active); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := task.publishLibraryMove(ctx, PayloadFromJob(active), source, target); err != nil {
 		t.Fatal(err)
+	}
+	stored, err := task.repo.FindByID(active.ID)
+	if err != nil || stored.FilePath != target {
+		t.Fatalf("publication returned before persisting target: %+v (%v)", stored, err)
+	}
+	if err := task.cleanupCommittedMove(PayloadFromJob(&model.Job{ID: orphan.jobID}), target, orphan); err != nil {
+		t.Fatal(err)
+	}
+	if owned, err := ownsPreparedMove(target, active.ID); err != nil || !owned {
+		t.Fatalf("stale cleanup affected current reservation: %v", err)
+	}
+	next := &model.Job{ID: "next", IdempotencyKey: "next", FilePath: source, Status: model.JobStatusMoving, LeaseOwner: "second"}
+	if err := task.repo.Create(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.publishLibraryMove(ctx, PayloadFromJob(next), source, target); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("active reservation: %v", err)
+	}
+	if owned, err := ownsPreparedMove(target, active.ID); err != nil || !owned {
+		t.Fatalf("active job lost its reservation: %v", err)
+	}
+	if err := task.repo.Delete(active.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.publishLibraryMove(ctx, PayloadFromJob(next), source, target); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("already published track: %v", err)
+	}
+	if _, err := os.Stat(moveDirectory(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted owner's reservation remains: %v", err)
 	}
 	if got, err := os.ReadFile(target); err != nil || string(got) != "audio" {
 		t.Fatalf("preferred target: %q (%v)", got, err)

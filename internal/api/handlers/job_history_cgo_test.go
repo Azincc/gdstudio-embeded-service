@@ -199,13 +199,21 @@ func TestPersistedJobHistoryPagination(t *testing.T) {
 	if err := db.CreateInBatches(jobs, 10).Error; err != nil {
 		t.Fatal(err)
 	}
+	// Version 1 already stored library_id on jobs, including labels no
+	// longer in the deployment's configuration.
+	if err := db.Exec("DROP TABLE playlist_imports").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE embed_schema_migrations SET version = 1 WHERE version = 2").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := closeDB(); err != nil {
 		t.Fatal(err)
 	}
 
 	db, _ = open()
 	router := gin.New()
-	cfg := &config.Config{Storage: config.StorageConfig{MusicDir: t.TempDir(), Libraries: []config.LibraryConfig{{ID: "other", MusicDir: t.TempDir()}}}}
+	cfg := &config.Config{Storage: config.StorageConfig{MusicDir: t.TempDir()}}
 	router.GET("/v1/jobs", NewJobHandler(cfg, repository.NewJobRepository(db), zap.NewNop(), "", time.Now()).List)
 	for _, tc := range []struct {
 		query               string

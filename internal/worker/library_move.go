@@ -295,7 +295,7 @@ func (m *libraryMove) releaseStaging() error {
 		return err
 	}
 	prefix := m.copyPrefix()
-	errs := []error{os.RemoveAll(m.readyDir)}
+	errs := []error{m.removeReadyDir()}
 	for _, entry := range entries {
 		if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, entry.Name())))
@@ -304,8 +304,19 @@ func (m *libraryMove) releaseStaging() error {
 	return errors.Join(errs...)
 }
 
-// Reconstruct only the paths in our on-disk manifest format. A reservation
-// with missing parts may have been partly published and must be preserved.
+// Detach the old reservation atomically before removing its contents. A new
+// writer can reserve the original name as soon as the rename completes.
+func (m *libraryMove) removeReadyDir() error {
+	private, err := os.MkdirTemp(filepath.Dir(m.readyDir), m.copyPrefix())
+	if err != nil {
+		return err
+	}
+	err = os.Rename(m.readyDir, filepath.Join(private, "reservation"))
+	return errors.Join(err, os.RemoveAll(private))
+}
+
+// Read the owner of a reservation and verify that the manifest's filename
+// belongs to this stem before reclaiming its private staging directory.
 func preparedMoveAt(target string) (*libraryMove, error) {
 	dir := moveDirectory(target)
 	data, err := readMoveManifest(dir)
@@ -317,23 +328,16 @@ func preparedMoveAt(target string) (*libraryMove, error) {
 		filepath.Base(lines[1]) != lines[1] || lines[2] != "audio.part" {
 		return nil, fmt.Errorf("invalid move manifest in %s", dir)
 	}
+	for i, part := range lines[3:] {
+		if (part != "lrc.part" && part != "nfo.part") || (i == 1 && (lines[3] != "lrc.part" || part != "nfo.part")) {
+			return nil, fmt.Errorf("invalid sidecars in %s", dir)
+		}
+	}
 	audio := filepath.Join(filepath.Dir(dir), lines[1])
 	if moveDirectory(audio) != dir {
 		return nil, fmt.Errorf("unexpected move destination in %s", dir)
 	}
-	m := &libraryMove{jobID: lines[0], readyDir: dir, prepared: true}
-	for _, part := range lines[2:] {
-		path := audio
-		switch part {
-		case "audio.part":
-		case "lrc.part", "nfo.part":
-			path = strings.TrimSuffix(audio, filepath.Ext(audio)) + "." + strings.TrimSuffix(part, ".part")
-		default:
-			return nil, fmt.Errorf("invalid staged filename in %s", dir)
-		}
-		m.files = append(m.files, moveFile{target: path, stagedName: part})
-	}
-	return m, nil
+	return &libraryMove{jobID: lines[0], readyDir: dir, prepared: true}, nil
 }
 
 // After a collision, the alternate name is safe only if no name in this set
@@ -352,7 +356,7 @@ func (m *libraryMove) discardUnpublished() bool {
 			return false
 		}
 	}
-	return os.RemoveAll(m.readyDir) == nil
+	return m.removeReadyDir() == nil
 }
 
 // Bypass io.Copy's whole-file kernel fast path so a large cross-volume copy

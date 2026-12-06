@@ -189,15 +189,10 @@ func (h *JobHandler) List(c *gin.Context) {
 		return
 	}
 	library := strings.TrimSpace(c.Query("library_id"))
-	if c.Request.URL.Query().Has("library_id") {
-		if library == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "library_id cannot be empty"})
-			return
-		}
-		if _, err := h.cfg.Storage.LibraryDir(library); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
+	// Historical jobs retain their library ID after a directory is unconfigured.
+	if c.Request.URL.Query().Has("library_id") && library == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "library_id cannot be empty"})
+		return
 	}
 	page, err := h.repo.FindPage(library, c.Query("status"), limit, offset, includeCounts)
 	if err != nil {
