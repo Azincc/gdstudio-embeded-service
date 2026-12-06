@@ -169,6 +169,15 @@ func (c *Client) TrackCover(ctx context.Context, source, trackID, picID string, 
 		data []byte
 	}
 	got, err := withCatalogProviders(ctx, c, source, mediaAttemptTimeout, func(ctx context.Context, provider string) (image, error) {
+		// An HTTP cover request has no preloaded tags. Keep the exact enhanced
+		// record so a later GD attempt can distinguish the two artwork IDs.
+		if provider == config.DownloadProviderNeteaseEnhanced && known == nil {
+			var err error
+			known, err = c.enhancedMetadata(ctx, trackID, false)
+			if err != nil {
+				return image{}, err
+			}
+		}
 		u, err := c.coverForProvider(ctx, provider, source, trackID, picID, known, false)
 		if err != nil {
 			return image{}, err

@@ -104,6 +104,10 @@ func TestTrackResourcesFailOverWithCorrectIdentifiers(t *testing.T) {
 	if err != nil || !bytes.Equal(data, pic.Bytes()) || !strings.HasSuffix(link, "/fallback.png") {
 		t.Fatalf("expected fallback: %s %v", link, err)
 	}
+	_, _, err = client.TrackCover(ctx, "netease", "7", meta.PicID, nil)
+	if err != nil {
+		t.Fatalf("cover endpoint could not recover when passed the enhanced artwork ID: %v", err)
+	}
 	lyrics, err := client.TrackLyrics(ctx, "netease", "7", "legacy-lyric")
 	if err != nil || lyrics.Lyric != "[00:02]hello" || lyrics.Translation != "[00:02]你好" {
 		t.Fatalf("bad lyrics: %+v %v", lyrics, err)
