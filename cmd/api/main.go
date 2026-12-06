@@ -98,7 +98,7 @@ func run(cfg *config.Config, log *zap.Logger) error {
 
 	// 设置路由
 	playlistHandler := handlers.NewPlaylistHandler(cfg.Storage, gdClient, repository.NewPlaylistImportRepository(db), log)
-	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore), playlistHandler, handlers.NewTrackSearchHandler(gdClient, log))
+	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore), playlistHandler, handlers.NewTrackHandler(gdClient, log))
 
 	// 启动服务器
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)

@@ -77,7 +77,7 @@ docker-compose logs -f embed-service
 
 打开服务根地址（默认 [http://localhost:5434/](http://localhost:5434/)），使用部署时配置的私有 `API_KEY` 登录。「下载任务」支持新建任务、暂停、继续和失败重试。下载期间会显示实时速度、已下载量，以及音源提供文件长度时的完成百分比、总大小和剩余大小。暂停会保留临时文件；继续时会重新取链接，音源支持字节范围请求且文件版本可校验时从断点续传，否则从头下载。标签写入、移动文件和曲库扫描会在下载完成后单独显示。
 
-任务按实际容器入库。MP3 和 FLAC 支持写入内嵌标签。M4A 和 OGG 保留原音频，获取到的歌词写入同名 `.lrc` 文件。上游搜索没有匹配时，下载任务沿用提交的曲目信息。目标文件重名时，新音频及其歌词文件名会加上任务 ID。若该名称也已占用，任务会报错并保留已有文件。
+任务按实际音频格式入库。网易云下载的 MP3、FLAC、M4A 和 OGG 均支持内嵌专辑封面和曲目标签。获取到的歌词也会写入同名 `.lrc` 文件。上游没有匹配时，下载任务沿用提交的曲目信息。目标文件重名时，新音频及其歌词文件名会加上任务 ID。若该名称也已占用，任务会报错并保留已有文件。
 
 下载与标签写入、移库可以并行，各自的并发上限为 `worker.max_concurrent`。每个 Worker 串行处理 Navidrome 全库扫描；扫描期间仍可写入新曲目，这些曲目会在后续扫描中处理。音频已写入音乐目录但扫描超时或失败时，不必重新下载：任务 `message` 会注明扫描未确认，可在 Navidrome 中手动重扫。音源没有提供的可选标签会保留；封面地址返回 HTML 等非图片内容时，会跳过封面而不影响音频入库。
 
@@ -85,13 +85,13 @@ docker-compose logs -f embed-service
 
 剩余大小至少 8 MiB、支持字节范围请求且有强 ETag 的音频，可以用四路并行下载。暂停会保留各分段，单个分段中断时从各自的断点重连。音源拒绝分段或返回不一致的数据时，服务会恢复为单路下载。
 
-Compose 内的网易云增强 API 通过 `http://ncm-api:3000` 供 Embed 访问。在「服务配置 → 音源 → 网易云搜索与下载接口顺序」选择首选接口后，下一次歌曲搜索和新领取的下载任务会使用保存的顺序。Echoes 通过当前音乐库的 Embed 搜索网易云歌曲，首选接口请求失败时由 Embed 查询备用接口。下载链接解析失败、音频传输失败或文件无效时，Worker 会用同一档音质尝试另一接口。单独部署增强 API 时，在 Embed 配置 `NETEASE_ENHANCED_BASE_URL`。有账号下载权限需求时，可在 Compose 的 `.env` 中设置供增强 API 使用的 `NETEASE_COOKIE`。
+Compose 内的网易云增强 API 通过 `http://ncm-api:3000` 供 Embed 访问。在「服务配置 → 音源 → 网易云接口顺序」设置首选接口。歌曲和专辑搜索、歌单、试听、歌词、封面、元数据候选和下载都使用该设置。增强 API 根据歌曲 ID 查询曲目所属专辑的封面；写入文件前，Worker 会获取并检查图片数据。首选接口请求失败时，Embed 会尝试备用接口。下载链接或音频无效时，Worker 以相同音质档位重试。单独部署增强 API 时，在 Embed 配置 `NETEASE_ENHANCED_BASE_URL`。需要账号下载权限时，可在 Compose 的 `.env` 中设置供增强 API 使用的 `NETEASE_COOKIE`。
 
 新任务使用 `999` 档位。失败任务可选「重试」沿用当前档位，或选「以更低的音质重试」沿 `999 → 740 → 320 → 192 → 128` 降一档后重新排队。增强 API 对应的音质依次为 `hires`、`lossless`、`exhigh`、`higher`、`standard`。任务显示最终下载的音源报告的码率。
 
 「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
 
-搜索与下载的接口顺序保存后立即生效。其他设置在重启 Embed 容器后生效。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
+网易云接口顺序保存后立即生效。其他设置在重启 Embed 容器后生效。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
 
 ### 本地开发
 
@@ -193,6 +193,15 @@ X-API-Key: your-api-key
 
 查询专辑时加上 `type=album`，例如 `/v1/external-tracks?source=netease&type=album&query=Genshin&page=1&limit=30`。接口返回匹配专辑的曲目，顺序沿用专辑详情。使用 `has_more` 判断是否继续读取下一页。
 
+使用相同的 API Key 可按歌曲 ID 读取以下资源，`source` 默认为 `netease`。
+
+| GET 路径 | 返回内容 |
+| --- | --- |
+| `/v1/external-tracks/{id}` | 歌名、艺术家、专辑、曲序、年份、封面及歌词标识 |
+| `/v1/external-tracks/{id}/cover` | 经 Embed 检查的图片地址 `url`，可选参数 `pic_id` |
+| `/v1/external-tracks/{id}/lyrics` | 原词 `lyric` 和翻译 `tlyric`，可选参数 `lyric_id` |
+| `/v1/external-tracks/{id}/preview` | 试听地址 `url`、码率、大小、格式及实际音源，可选参数 `br`，默认 320 |
+
 ### 网易云歌单
 
 以下接口使用同一 `X-API-Key`。
@@ -208,7 +217,7 @@ Embed 会复用曲库里的歌曲和现有下载任务，新下载任务默认�
 
 ### 元数据候选任务
 
-Echoes 直接向 GDStudio 查询候选。使用异步接口的客户端可通过 `POST /v1/metadata/candidates/jobs` 提交任务，并通过 `GET /v1/metadata/candidates/jobs/{id}` 查询结果。API 将任务写入 SQLite，Worker 领取并执行。只运行 API 时，新任务会保持排队，启动 Worker 后继续处理。
+配置了 Embed 的 Echoes 音乐库通过 Embed 搜索网易云元数据候选。使用异步接口的客户端可通过 `POST /v1/metadata/candidates/jobs` 提交任务，并通过 `GET /v1/metadata/candidates/jobs/{id}` 查询结果。API 将任务写入 SQLite，Worker 领取并执行。只运行 API 时，新任务会保持排队，启动 Worker 后继续处理。
 
 ### 编辑现有文件的元数据
 

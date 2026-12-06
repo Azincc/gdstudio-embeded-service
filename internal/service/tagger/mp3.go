@@ -90,7 +90,9 @@ func (t *Tagger) WriteMP3TagsWithID3v2(filePath string, metadata *model.TrackMet
 		if !strings.HasPrefix(mimeType, "image/") {
 			return fmt.Errorf("invalid cover image: detected %s", mimeType)
 		}
-		tag.DeleteFrames(tag.CommonID("Attached picture"))
+		frameID := tag.CommonID("Attached picture")
+		existing := slices.Clone(tag.GetFrames(frameID))
+		tag.DeleteFrames(frameID)
 		pic := id3v2.PictureFrame{
 			Encoding:    encoding,
 			MimeType:    mimeType,
@@ -99,6 +101,11 @@ func (t *Tagger) WriteMP3TagsWithID3v2(filePath string, metadata *model.TrackMet
 			Picture:     metadata.CoverData,
 		}
 		tag.AddAttachedPicture(pic)
+		for _, frame := range existing {
+			if old, ok := frame.(id3v2.PictureFrame); !ok || (old.PictureType != id3v2.PTFrontCover && old.PictureType != id3v2.PTOther) {
+				tag.AddFrame(frameID, frame)
+			}
+		}
 		t.logger.Debug("attached cover", zap.Int("size", len(metadata.CoverData)))
 	}
 

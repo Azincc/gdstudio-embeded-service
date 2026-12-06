@@ -86,6 +86,7 @@ func (r *PlaylistImportRunner) advance(ctx context.Context, batch *model.Playlis
 			job, err := r.jobs.EnsurePlaylistJob(ctx, &model.Job{
 				ID: uuid.NewString(), IdempotencyKey: "netease:" + track.ID + ":" + batch.LibraryID,
 				Source: "netease", TrackID: track.ID, LibraryID: batch.LibraryID, Title: track.Title,
+				PicID: track.PicID, LyricID: track.ID,
 				Artist: track.Artist, Album: track.Album, TrackNumber: track.Track, Quality: strconv.Itoa(model.DownloadQuality),
 				Status: model.JobStatusQueued,
 			})

@@ -78,6 +78,8 @@ func (t *Tagger) WriteTagsContext(ctx context.Context, filePath string, metadata
 		return t.WriteMP3TagsWithID3v2(filePath, metadata)
 	case ".flac":
 		return t.writeFLACTags(ctx, filePath, metadata)
+	case ".m4a", ".ogg":
+		return writeContainerTags(ctx, filePath, metadata)
 	default:
 		return fmt.Errorf("unsupported file format: %s", ext)
 	}

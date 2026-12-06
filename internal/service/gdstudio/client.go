@@ -87,15 +87,19 @@ type MetadataResult struct {
 	PicID       string
 	CoverURL    string
 	LyricID     string
+	provider    string
 }
+
+// ProviderName identifies the catalog that produced the metadata and its auxiliary IDs.
+func (m *MetadataResult) ProviderName() string { return m.provider }
 
 // ResolveMetadata 通过搜索结果反查曲目元数据、pic_id、lyric_id。
 func (c *Client) ResolveMetadata(source, trackID, title, artist string) (*MetadataResult, error) {
 	return c.ResolveMetadataContext(context.Background(), source, trackID, title, artist)
 }
 
-// ResolveMetadataContext 通过搜索结果反查曲目元数据，并支持取消正在进行的请求。
-func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, title, artist string) (*MetadataResult, error) {
+// resolveGDMetadata 通过 GD Studio 搜索结果反查曲目元数据。
+func (c *Client) resolveGDMetadata(ctx context.Context, source, trackID, title, artist string) (*MetadataResult, error) {
 	keywords := buildSearchKeywords(trackID, title, artist)
 	if len(keywords) == 0 {
 		return nil, fmt.Errorf("search keyword is empty")
@@ -118,6 +122,9 @@ func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, ti
 		sawNonEmptyResponse = true
 
 		if metadata, ok := pickMetadata(items, trackID, title, artist); ok {
+			if strings.EqualFold(source, "netease") && trackID != "" && metadata.TrackID != trackID {
+				continue
+			}
 			c.logger.Debug("resolved metadata from gdstudio search",
 				zap.String("source", source),
 				zap.String("track_id", trackID),
@@ -143,10 +150,10 @@ func (c *Client) ResolveMetadataContext(ctx context.Context, source, trackID, ti
 	return nil, ErrMetadataEmptyResponse
 }
 
-// SearchMetadataContext returns the raw metadata search results in source
+// searchGDMetadata returns the GD Studio metadata search results in source
 // order. Explicit user searches intentionally do not apply fuzzy matching or
 // discard results whose artist differs from the current file tags.
-func (c *Client) SearchMetadataContext(
+func (c *Client) searchGDMetadata(
 	ctx context.Context,
 	source string,
 	query string,
@@ -453,8 +460,14 @@ func (c *Client) DownloadCover(source, coverURL string) ([]byte, error) {
 
 // DownloadCoverContext 下载封面数据，并支持取消请求。
 func (c *Client) DownloadCoverContext(ctx context.Context, source, coverURL string) ([]byte, error) {
+	_, data, err := c.downloadCoverCandidate(ctx, source, coverURL)
+	return data, err
+}
+
+// Return the successful variant as well as its bytes so previews use the same image.
+func (c *Client) downloadCoverCandidate(ctx context.Context, source, coverURL string) (string, []byte, error) {
 	if coverURL == "" {
-		return nil, nil
+		return "", nil, nil
 	}
 
 	referer := coverReferer(source)
@@ -464,15 +477,15 @@ func (c *Client) DownloadCoverContext(ctx context.Context, source, coverURL stri
 	for _, candidate := range candidates {
 		data, err := downloadhttp.DownloadCover(ctx, c.downloadClient, candidate, referer)
 		if err == nil {
-			return data, nil
+			return candidate, data, nil
 		}
 		lastErr = err
 	}
 
 	if lastErr != nil {
-		return nil, lastErr
+		return "", nil, lastErr
 	}
-	return nil, fmt.Errorf("cover download failed")
+	return "", nil, fmt.Errorf("cover download failed")
 }
 
 // sanitizeURL 清理 URL

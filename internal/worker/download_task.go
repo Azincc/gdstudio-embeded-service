@@ -13,19 +13,11 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"github.com/azin/gdstudio-embed-service/internal/repository"
-	"github.com/azin/gdstudio-embed-service/internal/service/downloadhttp"
 	"github.com/azin/gdstudio-embed-service/internal/service/gdstudio"
 	"github.com/azin/gdstudio-embed-service/internal/service/navidrome"
 	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
-)
-
-const (
-	// 封面/歌词获取的重试参数
-	auxMaxRetries    = 3
-	auxRetryBaseWait = 1 * time.Second
-	auxMaxWait       = 8 * time.Second
 )
 
 // DownloadPayload 下载任务载荷
@@ -450,13 +442,9 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 	coverID := firstNonEmptyString(payload.PicID, payload.TrackID)
 	lyricID := firstNonEmptyString(payload.LyricID, payload.TrackID)
 
-	var coverURL string
-	var coverData []byte
-
-	// Upstream tags and artwork are optional. Keep time for writing the file when
-	// enrichment times out, and preserve the caller's cancellation separately.
-	enrichCtx, stopEnrichment := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
-	defer stopEnrichment()
+	// Give each optional lookup a separate deadline. An unavailable metadata
+	// service must not consume the cover or lyric lookup's entire budget.
+	lookupCtx, stopLookup := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
 	var gdMeta *gdstudio.MetadataResult
 	lookup := func(lookupCtx context.Context) error {
 		var err error
@@ -465,10 +453,11 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 	}
 	var lookupErr error
 	if strings.TrimSpace(job.Title) == "" {
-		lookupErr = gdstudio.RetryMetadata(enrichCtx, lookup)
+		lookupErr = gdstudio.RetryMetadata(lookupCtx, lookup)
 	} else {
-		lookupErr = lookup(enrichCtx)
+		lookupErr = lookup(lookupCtx)
 	}
+	stopLookup()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -479,63 +468,34 @@ func (t *DownloadTask) stageTagging(ctx context.Context, payload *DownloadPayloa
 		coverID = firstNonEmptyString(gdMeta.PicID, coverID)
 		lyricID = firstNonEmptyString(gdMeta.LyricID, lyricID)
 	}
+
 	ext := strings.ToLower(filepath.Ext(job.FilePath))
-	writeEmbeddedTags := ext == ".mp3" || ext == ".flac"
-	if writeEmbeddedTags && coverID != "" {
-		var resolvedCoverURL string
-		err := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
-			url, resolveErr := t.gdClient.ResolveCoverContext(enrichCtx, payload.Source, coverID)
-			if resolveErr != nil {
-				return resolveErr
-			}
-			resolvedCoverURL = url
-			return nil
-		}, isNotFoundError)
+	writeEmbeddedTags := ext == ".mp3" || ext == ".flac" || strings.EqualFold(payload.Source, "netease")
+	var coverURL string
+	var coverData []byte
+	if writeEmbeddedTags {
+		coverCtx, cancel := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
+		coverURL, coverData, err = t.gdClient.TrackCover(coverCtx, payload.Source, payload.TrackID, coverID, gdMeta)
+		cancel()
 		if err != nil {
-			t.logger.Warn("gdstudio cover resolve failed",
-				zap.String("source", payload.Source),
-				zap.String("pic_id", coverID),
-				zap.Error(err))
-		} else if resolvedCoverURL != "" {
-			coverURL = resolvedCoverURL
-			dlErr := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
-				data, downloadErr := t.gdClient.DownloadCoverContext(enrichCtx, payload.Source, resolvedCoverURL)
-				if downloadErr != nil {
-					return downloadErr
-				}
-				coverData = data
-				return nil
-			}, func(err error) bool { return errors.Is(err, downloadhttp.ErrInvalidCover) || isNotFoundError(err) })
-			if dlErr != nil {
-				t.logger.Warn("gdstudio cover download failed",
-					zap.String("source", payload.Source),
-					zap.String("pic_id", coverID),
-					zap.String("cover_url", resolvedCoverURL),
-					zap.Error(dlErr))
-			}
+			t.logger.Warn("track artwork unavailable", zap.String("job_id", job.ID), zap.Error(err))
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	var lyrics string
-	var translation string
+	var lyrics, translation string
 	if lyricID != "" {
-		var lyricResult *gdstudio.LyricResult
-		err := retryWithBackoffContext(enrichCtx, auxMaxRetries, auxRetryBaseWait, func() error {
-			result, e := t.gdClient.ResolveLyricsContext(enrichCtx, payload.Source, lyricID)
-			if e != nil {
-				return e
-			}
-			lyricResult = result
-			return nil
-		}, isNotFoundError)
+		lyricCtx, cancel := context.WithTimeout(ctx, t.cfg.Worker.TagWriteTimeout)
+		result, err := t.gdClient.TrackLyrics(lyricCtx, payload.Source, payload.TrackID, lyricID)
+		cancel()
 		if err != nil {
-			t.logger.Warn("failed to resolve lyrics after retries", zap.Int("max_retries", auxMaxRetries), zap.Error(err))
-		} else if lyricResult != nil {
-			lyrics = lyricResult.Lyric
-			translation = lyricResult.Translation
+			t.logger.Warn("track lyrics unavailable", zap.String("job_id", job.ID), zap.Error(err))
+		} else if result != nil {
+			lyrics, translation = result.Lyric, result.Translation
 		}
 	}
-
 	if coverID != "" {
 		job.PicID = coverID
 	}
@@ -838,57 +798,6 @@ func (t *DownloadTask) buildTargetPath(job *model.Job) (string, error) {
 	filename := fmt.Sprintf("%02d - %s%s", job.TrackNumber, cleanTitle, ext)
 
 	return t.cfg.Storage.LibraryPath(job.LibraryID, filepath.Join(cleanArtist, cleanAlbum, filename))
-}
-
-// retryWithBackoffContext 通用重试函数，支持指数退避和取消。
-// skipRetry 可选回调：如果返回 true 则不再重试（如 404 not found）。
-func retryWithBackoffContext(
-	ctx context.Context,
-	maxRetries int,
-	baseWait time.Duration,
-	fn func() error,
-	skipRetry func(error) bool,
-) error {
-	var lastErr error
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		lastErr = fn()
-		if lastErr == nil {
-			return nil
-		}
-		// 判断是否应跳过重试（不可恢复的错误）
-		if skipRetry != nil && skipRetry(lastErr) {
-			return lastErr
-		}
-		// 最后一次失败不再等待
-		if attempt < maxRetries-1 {
-			wait := baseWait * time.Duration(1<<uint(attempt)) // 1s, 2s, 4s ...
-			if wait > auxMaxWait {
-				wait = auxMaxWait
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	return lastErr
-}
-
-// isNotFoundError 判断错误是否为资源不存在（不可恢复），不需要重试。
-func isNotFoundError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errMsg := strings.ToLower(err.Error())
-	return strings.Contains(errMsg, "not found") || strings.Contains(errMsg, "empty or error response")
 }
 
 // sanitizeFilename 清理文件名

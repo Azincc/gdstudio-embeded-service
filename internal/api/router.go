@@ -16,7 +16,7 @@ func SetupRouter(
 	metadataHandler *handlers.MetadataHandler,
 	settingsHandler *handlers.SettingsHandler,
 	playlists *handlers.PlaylistHandler,
-	searchTracks gin.HandlerFunc,
+	tracks *handlers.TrackHandler,
 ) *gin.Engine {
 	// 设置 Gin 模式
 	gin.SetMode(cfg.Server.Mode)
@@ -54,7 +54,11 @@ func SetupRouter(
 		v1.DELETE("/jobs/:id", jobHandler.Delete)
 		v1.POST("/jobs/batch-delete", jobHandler.BatchDelete)
 		v1.GET("/external-playlists", playlists.Search)
-		v1.GET("/external-tracks", searchTracks)
+		v1.GET("/external-tracks", tracks.Search)
+		v1.GET("/external-tracks/:id", tracks.Detail)
+		v1.GET("/external-tracks/:id/preview", tracks.Preview)
+		v1.GET("/external-tracks/:id/cover", tracks.Cover)
+		v1.GET("/external-tracks/:id/lyrics", tracks.Lyrics)
 		v1.GET("/external-playlists/:id", playlists.Detail)
 		v1.GET("/playlist-imports/:id", playlists.ImportStatus)
 		v1.POST("/playlist-imports/:id", playlists.Import)

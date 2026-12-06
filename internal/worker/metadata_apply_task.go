@@ -74,13 +74,11 @@ func (t *MetadataApplyTask) ProcessJob(ctx context.Context, job *model.MetadataJ
 	if strings.TrimSpace(editable.CoverURL) != "" {
 		data, coverErr := t.resolver.DownloadCover(ctx, editable.CoverURL)
 		if coverErr != nil {
-			t.logger.Warn("download cover failed",
-				zap.String("job_id", job.ID),
-				zap.String("cover_url", editable.CoverURL),
-				zap.Error(coverErr))
-		} else {
-			coverData = data
+			err := fmt.Errorf("fetch requested cover: %w", coverErr)
+			t.markFailed(job, err)
+			return err
 		}
+		coverData = data
 	}
 	if err := ctx.Err(); err != nil {
 		return err

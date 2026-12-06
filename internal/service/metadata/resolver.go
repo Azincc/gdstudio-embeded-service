@@ -19,6 +19,7 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"github.com/azin/gdstudio-embed-service/internal/service/downloadhttp"
 	"github.com/azin/gdstudio-embed-service/internal/service/gdstudio"
+	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
 	id3v2 "github.com/bogem/id3v2/v2"
 	"go.uber.org/zap"
 )
@@ -82,7 +83,7 @@ func (r *Resolver) ResolveCandidates(
 
 // ResolveCandidatesWithSearch reads the current file tags and, when the user
 // selected search dimensions, returns independent raw result lists from each
-// configured GDMusic source.
+// configured music source.
 func (r *Resolver) ResolveCandidatesWithSearch(
 	ctx context.Context,
 	song model.SongMetadataReference,
@@ -102,7 +103,7 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 
 	currentFallback := sanitizeEditableMetadata(song.ToEditableMetadata())
 	current := currentFallback
-	if readCurrent, readErr := readCurrentMetadata(absolutePath); readErr != nil {
+	if readCurrent, readErr := readCurrentMetadata(ctx, absolutePath); readErr != nil {
 		r.logger.Warn("failed to read current file tags, fallback to request",
 			zap.String("path", absolutePath),
 			zap.Error(readErr))
@@ -157,7 +158,7 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 
 	reportProgress(model.MetadataCandidatesJobStatusSearchingSong, "")
 	if r.gdClient == nil {
-		return nil, absolutePath, fmt.Errorf("gdmusic client is unavailable")
+		return nil, absolutePath, fmt.Errorf("music provider client is unavailable")
 	}
 
 	candidateSources := []string{"netease", "kuwo"}
@@ -222,7 +223,7 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 	}
 	if successfulLookups == 0 && len(lookupErrors) > 0 {
 		return nil, absolutePath, fmt.Errorf(
-			"gdmusic candidate lookup failed after independent retries of up to %s: %w",
+			"music candidate lookup failed after independent retries of up to %s: %w",
 			gdstudio.MetadataRetryMaxElapsed,
 			errors.Join(lookupErrors...),
 		)
@@ -240,7 +241,11 @@ func (r *Resolver) ResolveCandidatesWithSearch(
 			if gdMeta == nil {
 				continue
 			}
-			addCandidate("gdstudio_"+source, gdMeta.TrackID, model.EditableMetadata{
+			provider := "gdstudio_" + source
+			if gdMeta.ProviderName() == config.DownloadProviderNeteaseEnhanced {
+				provider = config.DownloadProviderNeteaseEnhanced
+			}
+			addCandidate(provider, gdMeta.TrackID, model.EditableMetadata{
 				Title:       gdMeta.Title,
 				Artist:      gdMeta.Artist,
 				Album:       gdMeta.Album,
@@ -272,7 +277,7 @@ func (r *Resolver) enrichCandidateCovers(
 	semaphore := make(chan struct{}, metadataCoverLookupConcurrency)
 	var wg sync.WaitGroup
 	for _, result := range results {
-		if result == nil || strings.TrimSpace(result.PicID) == "" {
+		if result == nil || result.CoverURL != "" || (result.TrackID == "" && result.PicID == "") {
 			continue
 		}
 		result := result
@@ -286,7 +291,7 @@ func (r *Resolver) enrichCandidateCovers(
 				return
 			}
 
-			coverURL, err := r.gdClient.ResolveCoverPreviewContext(ctx, source, result.PicID)
+			coverURL, err := r.gdClient.TrackCoverURL(ctx, source, result.TrackID, result.PicID, result)
 			if err != nil {
 				r.logger.Warn("metadata candidate cover lookup failed",
 					zap.String("song_id", songID),
@@ -429,12 +434,14 @@ func candidateKey(metadata model.EditableMetadata) string {
 	}, "|"))
 }
 
-func readCurrentMetadata(path string) (model.EditableMetadata, error) {
+func readCurrentMetadata(ctx context.Context, path string) (model.EditableMetadata, error) {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".mp3":
 		return readMP3Metadata(path)
 	case ".flac":
 		return readFLACMetadata(path)
+	case ".m4a", ".ogg":
+		return tagger.ReadContainerTags(ctx, path)
 	default:
 		return model.EditableMetadata{}, fmt.Errorf("unsupported audio format: %s", filepath.Ext(path))
 	}

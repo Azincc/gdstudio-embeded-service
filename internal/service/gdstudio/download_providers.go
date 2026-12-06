@@ -111,8 +111,12 @@ func enhancedLevel(quality int) string {
 }
 
 func (c *Client) resolveEnhancedURL(ctx context.Context, trackID string, quality int) (*URLResult, error) {
+	return c.enhancedAudio(ctx, "/song/download/url/v1", trackID, quality, false)
+}
+
+func (c *Client) enhancedAudio(ctx context.Context, path, trackID string, quality int, allowTrial bool) (*URLResult, error) {
 	query := url.Values{"id": {trackID}, "level": {enhancedLevel(quality)}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.enhancedBaseURL+"/song/download/url/v1?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.enhancedBaseURL+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +166,7 @@ func (c *Client) resolveEnhancedURL(ctx context.Context, trackID string, quality
 	if track.ID != "" && track.ID.String() != trackID {
 		return nil, errors.New("download API returned a different track")
 	}
-	if trial := bytes.TrimSpace(track.FreeTrialInfo); len(trial) != 0 && string(trial) != "null" {
+	if trial := bytes.TrimSpace(track.FreeTrialInfo); !allowTrial && len(trial) != 0 && string(trial) != "null" {
 		return nil, errors.New("download API returned a trial clip")
 	}
 	media, err := url.Parse(track.URL)

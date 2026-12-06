@@ -16,6 +16,8 @@ type ExternalTrack struct {
 	Title    string `json:"title"`
 	Artist   string `json:"artist"`
 	Album    string `json:"album"`
+	CoverURL string `json:"cover_url,omitempty"`
+	PicID    string `json:"pic_id,omitempty"`
 	Track    int    `json:"track_number"`
 	Duration int    `json:"duration_ms"`
 }

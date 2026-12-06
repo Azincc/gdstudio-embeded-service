@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
 )
 
@@ -34,6 +37,7 @@ type neteaseTrack struct {
 		Name string `json:"name"`
 	} `json:"ar"`
 	Album struct {
+		ID          json.Number `json:"id"`
 		Name        string      `json:"name"`
 		CoverURL    string      `json:"picUrl"`
 		PicID       json.Number `json:"pic"`
@@ -55,24 +59,45 @@ func (s neteaseTrack) item() model.ExternalTrack {
 		artists = append(artists, artist.Name)
 	}
 	return model.ExternalTrack{ID: s.ID.String(), Title: s.Title, Artist: strings.Join(artists, " / "),
-		Album: s.Album.Name, Track: s.Track, Duration: s.Duration}
+		Album: s.Album.Name, Track: s.Track, Duration: s.Duration,
+		CoverURL: strings.Replace(s.Album.CoverURL, "http://", "https://", 1),
+		PicID:    firstNonEmpty(s.Album.PicIDString, s.Album.PicID.String())}
 }
 
 func (c *Client) SearchPlaylists(ctx context.Context, query string, limit, offset int) ([]model.ExternalPlaylist, int, error) {
+	type page struct {
+		items []model.ExternalPlaylist
+		total int
+	}
+	result, err := withCatalogProviders(ctx, c, "netease", 6*time.Second, func(attempt context.Context, provider string) (page, error) {
+		items, total, err := c.searchPlaylists(attempt, provider, query, limit, offset)
+		return page{items, total}, err
+	})
+	return result.items, result.total, err
+}
+
+func (c *Client) searchPlaylists(ctx context.Context, provider, query string, limit, offset int) ([]model.ExternalPlaylist, int, error) {
 	var result struct {
 		Code   int `json:"code"`
-		Result struct {
+		Result *struct {
 			Playlists []neteasePlaylist `json:"playlists"`
 			Count     int               `json:"playlistCount"`
 		} `json:"result"`
 	}
-	err := c.neteaseJSON(ctx, "/api/search/get/web", map[string]string{
-		"s": query, "type": "1000", "total": "true", "limit": strconv.Itoa(limit), "offset": strconv.Itoa(offset),
-	}, &result)
+	params := url.Values{"type": {"1000"}, "limit": {strconv.Itoa(limit)}, "offset": {strconv.Itoa(offset)}}
+	var err error
+	if provider == config.DownloadProviderNeteaseEnhanced {
+		params.Set("keywords", query)
+		err = c.readSearchJSON(ctx, c.enhancedHTTP, c.enhancedBaseURL+"/cloudsearch", params, &result)
+	} else {
+		err = c.neteaseJSON(ctx, "/api/search/get/web", map[string]string{
+			"s": query, "type": "1000", "total": "true", "limit": strconv.Itoa(limit), "offset": strconv.Itoa(offset),
+		}, &result)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
-	if result.Code != 200 {
+	if result.Code != 200 || result.Result == nil {
 		return nil, 0, fmt.Errorf("NetEase playlist search code %d", result.Code)
 	}
 	items := make([]model.ExternalPlaylist, 0, len(result.Result.Playlists))
@@ -91,17 +116,28 @@ type PlaylistDetail struct {
 }
 
 func (c *Client) GetPlaylist(ctx context.Context, id string) (PlaylistDetail, error) {
+	return withCatalogProviders(ctx, c, "netease", 16*time.Second, func(attempt context.Context, provider string) (PlaylistDetail, error) {
+		return c.getPlaylist(attempt, provider, id)
+	})
+}
+
+func (c *Client) getPlaylist(ctx context.Context, provider, id string) (PlaylistDetail, error) {
 	var result struct {
 		Code     int             `json:"code"`
 		Playlist neteasePlaylist `json:"playlist"`
 	}
-	err := c.playlistJSON(ctx, c.apiURL, map[string]string{"types": "playlist", "id": id}, &result)
-	if err != nil || result.Code != 200 || result.Playlist.ID.String() != id {
-		result.Playlist = neteasePlaylist{}
-		err = c.neteaseJSON(ctx, "/api/v6/playlist/detail", map[string]string{"id": id, "n": "1000"}, &result)
-		if err != nil {
-			return PlaylistDetail{}, err
+	var err error
+	if provider == config.DownloadProviderNeteaseEnhanced {
+		err = c.readSearchJSON(ctx, c.enhancedHTTP, c.enhancedBaseURL+"/playlist/detail", url.Values{"id": {id}}, &result)
+	} else {
+		err = c.playlistJSON(ctx, c.apiURL, map[string]string{"types": "playlist", "id": id}, &result)
+		if err != nil || result.Code != 200 || result.Playlist.ID.String() != id {
+			result.Playlist = neteasePlaylist{}
+			err = c.neteaseJSON(ctx, "/api/v6/playlist/detail", map[string]string{"id": id, "n": "1000"}, &result)
 		}
+	}
+	if err != nil {
+		return PlaylistDetail{}, err
 	}
 	p := result.Playlist
 	if result.Code != 200 || p.ID.String() != id {
@@ -118,22 +154,36 @@ func (c *Client) GetPlaylist(ctx context.Context, id string) (PlaylistDetail, er
 	for _, track := range p.TrackIDs {
 		order = append(order, track.ID)
 	}
-	missing := make([]map[string]json.Number, 0)
+	missing := make([]json.Number, 0)
 	for _, tid := range order {
 		if _, ok := byID[tid]; !ok {
-			missing = append(missing, map[string]json.Number{"id": tid})
+			missing = append(missing, tid)
 		}
 	}
 	for start := 0; start < len(missing); start += 50 {
-		ids, err := json.Marshal(missing[start:min(start+50, len(missing))])
-		if err != nil {
-			return PlaylistDetail{}, err
-		}
+		batch := missing[start:min(start+50, len(missing))]
 		var enriched struct {
 			Code  int            `json:"code"`
 			Songs []neteaseTrack `json:"songs"`
 		}
-		if err := c.neteaseJSON(ctx, "/api/v3/song/detail", map[string]string{"c": string(ids)}, &enriched); err != nil {
+		if provider == config.DownloadProviderNeteaseEnhanced {
+			ids := make([]string, len(batch))
+			for i, trackID := range batch {
+				ids[i] = trackID.String()
+			}
+			err = c.readSearchJSON(ctx, c.enhancedHTTP, c.enhancedBaseURL+"/song/detail", url.Values{"ids": {strings.Join(ids, ",")}}, &enriched)
+		} else {
+			ids := make([]map[string]json.Number, len(batch))
+			for i, trackID := range batch {
+				ids[i] = map[string]json.Number{"id": trackID}
+			}
+			raw, marshalErr := json.Marshal(ids)
+			if marshalErr != nil {
+				return PlaylistDetail{}, marshalErr
+			}
+			err = c.neteaseJSON(ctx, "/api/v3/song/detail", map[string]string{"c": string(raw)}, &enriched)
+		}
+		if err != nil {
 			return PlaylistDetail{}, err
 		}
 		if enriched.Code != 200 {

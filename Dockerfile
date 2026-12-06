@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM alpine:latest
 
 # 安装运行时依赖；flac 包提供 metaflac。
-RUN apk add --no-cache ca-certificates tzdata flac && \
+RUN apk add --no-cache ca-certificates tzdata flac py3-mutagen py3-pillow && \
     addgroup -g 1000 appuser && \
     adduser -D -u 1000 -G appuser appuser
 
