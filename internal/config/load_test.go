@@ -70,3 +70,17 @@ func TestScanTimeoutPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestLibraryPathAcceptsCanonicalPathUnderLinkedRoot(t *testing.T) {
+	root := t.TempDir()
+	link := filepath.Join(t.TempDir(), "library")
+	if err := os.Symlink(root, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	cfg := StorageConfig{MusicDir: link}
+	want := filepath.Join(link, "Album", "Track.flac")
+	got, err := cfg.LibraryPath("default", filepath.Join(root, "Album", "Track.flac"))
+	if err != nil || got != want {
+		t.Fatalf("canonical path: got %q, %v; want %q", got, err, want)
+	}
+}

@@ -20,6 +20,17 @@ func TestConcurrentStartupMigratesSharedDatabase(t *testing.T) {
 		Driver: "sqlite", MaxOpenConns: 1, MaxIdleConns: 1,
 		DSN: "file:" + filepath.ToSlash(path) + "?_journal_mode=WAL&_busy_timeout=5000",
 	}}
+	// Version 1 predates playlist imports. Both processes may attempt the upgrade.
+	old, err := sql.Open("sqlite3", cfg.Database.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec("CREATE TABLE embed_schema_migrations (version INTEGER PRIMARY KEY); INSERT INTO embed_schema_migrations VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for i := 0; i < 2; i++ {
@@ -27,7 +38,7 @@ func TestConcurrentStartupMigratesSharedDatabase(t *testing.T) {
 			<-start
 			db, err := Open(context.Background(), cfg)
 			if err == nil {
-				err = db.Exec("SELECT id FROM metadata_candidate_jobs LIMIT 1").Error
+				err = db.Exec("SELECT id FROM metadata_candidate_jobs UNION ALL SELECT id FROM playlist_imports LIMIT 1").Error
 				Close(db, zap.NewNop())
 			}
 			results <- err

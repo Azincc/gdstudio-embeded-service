@@ -83,6 +83,10 @@ docker-compose logs -f embed-service
 
 下载任务保存在 SQLite 中，超过 50 条的历史记录也可按页查看。管理台每页显示 20 条，同一浏览器会记住上次打开的页面、任务状态筛选和页码。切换筛选会从第一页开始，删除记录导致原页消失时会回到最后一个有效页。
 
+剩余大小至少 8 MiB、支持字节范围请求且有强 ETag 的音频，可以用四路并行下载。暂停会保留各分段，单个分段中断时从各自的断点重连。音源拒绝分段或返回不一致的数据时，服务会恢复为单路下载。
+
+新任务向 GDStudio 请求 `br=999`。失败任务可选「重试」沿用当前档位，或选「以更低的音质重试」沿 `999 → 740 → 320 → 192 → 128` 降一档后重新排队。手动选择的档位会保留，取链接失败时只在该档重试。实际码率来自 GDStudio 返回的链接信息。
+
 「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
 
 保存后重启 Embed 容器，让 API 和 Worker 加载新配置。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
@@ -162,8 +166,7 @@ X-API-Key: your-api-key
 {
   "source": "netease",
   "track_id": "5084198",
-  "library_id": "default",
-  "quality": "best"
+  "library_id": "default"
 }
 ```
 
@@ -176,11 +179,22 @@ GET /v1/jobs/{job_id}
 X-API-Key: your-api-key
 ```
 
-列表接口 `GET /v1/jobs` 支持 `status`、`limit`（单页默认 50，最多 100）和 `offset`。响应的 `total` 是符合筛选条件的任务总数，`has_more` 表示还有下一页。传入 `include_counts=true` 可同时获取 `status_counts`，其中包含所有任务按状态统计的数量，缺少的状态按零计。
+列表接口 `GET /v1/jobs` 支持 `library_id`、`status`、`limit`（单页默认 50，最多 100）和 `offset`。响应的 `total` 是符合筛选条件的任务总数，`has_more` 表示还有下一页。传入 `include_counts=true` 可同时获取 `status_counts`，其中包含所选音乐库按状态统计的任务数量，缺少的状态按零计。省略 `library_id` 时返回全部音乐库的任务和统计。
 
 任务字段 `completed_bytes`、`total_bytes` 和 `speed_bytes_per_second` 分别表示已传字节数、总字节数和每秒传输字节数。`total_bytes` 大于零时可计算剩余量。
 
-使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。
+使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。重试接口默认使用当前档位，传入 `{"lower_quality":true}` 可降一档。可同时传入列表里的 `retry_count`，避免对已重新排队的任务重复降档。
+
+### 网易云歌单
+
+以下接口使用同一 `X-API-Key`。
+
+- `GET /v1/external-playlists?query=歌单名称&offset=0` 搜索公开歌单，支持 `limit` 和 `offset` 分页。
+- `GET /v1/external-playlists/{id}` 按原顺序返回曲目和无法读取的曲目数。
+- `POST /v1/playlist-imports/{id}` 传入 `{"library_id":"default"}` 后提交整单导入。可加 `"retry_failed":true` 重试未完成的下载。
+- `GET /v1/playlist-imports/{id}?library_id=default` 查询导入状态。
+
+Embed 会复用曲库里的歌曲和现有下载任务，新下载任务默认使用 `999`。导入由 Worker 持续处理，并在 Embed 配置的 Navidrome 账号下创建私有歌单，按原顺序加入已入库的曲目。
 
 调用 `POST /v1/jobs/{job_id}/cancel` 可取消进行中或已暂停的任务。调用 `DELETE /v1/jobs/{job_id}` 可删除任务记录。
 

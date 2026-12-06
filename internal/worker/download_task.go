@@ -279,40 +279,9 @@ func PayloadFromJob(job *model.Job) *DownloadPayload {
 func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayload) error {
 	t.logger.Info("resolving metadata", zap.String("job_id", payload.JobID))
 
-	// 解析音频 URL
-	bitrates := t.getBitrateCandidates(payload.Quality)
-	var (
-		urlResult *gdstudio.URLResult
-		lastErr   error
-	)
-	for idx, bitrate := range bitrates {
-		urlResult, lastErr = t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, bitrate)
-		if lastErr == nil {
-			if idx > 0 {
-				t.logger.Warn("resolve url succeeded after bitrate fallback",
-					zap.String("job_id", payload.JobID),
-					zap.String("source", payload.Source),
-					zap.String("track_id", payload.TrackID),
-					zap.Int("selected_bitrate", bitrate))
-			}
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		// 非最后一次失败时才打印回退提示，避免日志噪音。
-		if idx < len(bitrates)-1 {
-			t.logger.Warn("resolve url failed, trying fallback bitrate",
-				zap.String("job_id", payload.JobID),
-				zap.String("source", payload.Source),
-				zap.String("track_id", payload.TrackID),
-				zap.Int("bitrate", bitrate),
-				zap.Error(lastErr))
-		}
-	}
-	if lastErr != nil {
-		return fmt.Errorf("failed to resolve url after trying bitrates %v: %w", bitrates, lastErr)
+	urlResult, err := t.resolveAudio(ctx, payload)
+	if err != nil {
+		return err
 	}
 
 	// 更新任务信息
@@ -333,6 +302,15 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 	}
 
 	return nil
+}
+
+func (t *DownloadTask) resolveAudio(ctx context.Context, payload *DownloadPayload) (*gdstudio.URLResult, error) {
+	quality := model.RequestedDownloadQuality(payload.Quality)
+	result, err := t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, quality)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve audio at br=%d: %w", quality, err)
+	}
+	return result, nil
 }
 
 // stageDownload 阶段2：下载文件
@@ -627,7 +605,7 @@ func (t *DownloadTask) stageMoving(ctx context.Context, payload *DownloadPayload
 		target = alternate
 	}
 	move, err := t.publishLibraryMove(ctx, payload, source, target)
-	if target != alternate && errors.Is(err, os.ErrExist) && (move == nil || move.discardUnpublished()) {
+	if target != alternate && errors.Is(err, os.ErrExist) && (move == nil || !move.prepared) {
 		target = alternate
 		move, err = t.publishLibraryMove(ctx, payload, source, target)
 	}
@@ -650,18 +628,73 @@ func (t *DownloadTask) publishLibraryMove(ctx context.Context, payload *Download
 	if err != nil {
 		return nil, err
 	}
-	if err := move.prepare(ctx); err != nil {
-		return move, err
+	err = move.prepare(ctx)
+	if errors.Is(err, os.ErrExist) {
+		// A worker may have exited after preparing a now-deleted job.
+		var reclaimed bool
+		reclaimErr := t.repo.WithMoveLock(func(repo *repository.JobRepository) error {
+			staged, err := preparedMoveAt(target)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			owner, err := repo.FindByID(staged.jobID)
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if retiredMoveOwner(owner) {
+				reclaimed = staged.discardUnpublished()
+			}
+			return nil
+		})
+		if reclaimErr != nil {
+			return move, reclaimErr
+		}
+		if reclaimed {
+			err = move.prepare(ctx)
+		}
 	}
-	// A cancellation or takeover can arrive while a large file is being copied.
-	active, err := t.repo.LeaseActive(payload.JobID, payload.LeaseOwner)
 	if err != nil {
 		return move, err
 	}
-	if !active {
-		return move, repository.ErrLeaseLost
-	}
-	return move, move.publish(ctx)
+	pending, verifyErr := move.pendingFiles(ctx)
+	err = t.repo.WithMoveLock(func(repo *repository.JobRepository) error {
+		job, err := repo.FindByID(payload.JobID)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		// A cancelled or deleted job cannot resume. A paused or reclaimed
+		// job still needs its private files, even when this worker lost its lease.
+		if retiredMoveOwner(job) {
+			owned, err := ownsPreparedMove(target, payload.JobID)
+			if err != nil {
+				return err
+			}
+			if owned {
+				move.discardUnpublished()
+			}
+			return repository.ErrLeaseLost
+		}
+		if job.LeaseOwner != payload.LeaseOwner || job.Status != model.JobStatusMoving {
+			return repository.ErrLeaseLost
+		}
+		err = verifyErr
+		if err == nil {
+			err = move.publish(ctx, pending)
+		}
+		if errors.Is(err, os.ErrExist) && move.discardUnpublished() {
+			move.prepared = false
+		}
+		return err
+	})
+	return move, err
+}
+
+func retiredMoveOwner(job *model.Job) bool {
+	return job == nil || job.Status == model.JobStatusCancelled ||
+		job.Status == model.JobStatusFailed || job.Status == model.JobStatusDone
 }
 
 // stageScanning 阶段5：触发 Navidrome 扫描
@@ -712,20 +745,6 @@ func (t *DownloadTask) buildTargetPath(job *model.Job) (string, error) {
 	filename := fmt.Sprintf("%02d - %s%s", job.TrackNumber, cleanTitle, ext)
 
 	return t.cfg.Storage.LibraryPath(job.LibraryID, filepath.Join(cleanArtist, cleanAlbum, filename))
-}
-
-// getBitrateCandidates 按优先级返回 GD 音质档位，999 和 740 分别为 24-bit 和 16-bit 无损。
-func (t *DownloadTask) getBitrateCandidates(quality string) []int {
-	switch strings.ToLower(quality) {
-	case "best", "lossless":
-		return []int{999, 740, 320, 192, 128}
-	case "medium":
-		return []int{192, 128}
-	case "low":
-		return []int{128}
-	default:
-		return []int{320, 192, 128} // high 或未知的档位
-	}
 }
 
 // retryWithBackoffContext 通用重试函数，支持指数退避和取消。

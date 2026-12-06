@@ -29,5 +29,6 @@ var (
 	ErrJobCancelled     = errors.New("job cancelled")
 	ErrJobPaused        = errors.New("job paused")
 	ErrJobStateConflict = errors.New("invalid job state for action")
+	ErrLowestQuality    = errors.New("job already uses the lowest quality tier")
 	ErrLeaseLost        = errors.New("job lease lost")
 )

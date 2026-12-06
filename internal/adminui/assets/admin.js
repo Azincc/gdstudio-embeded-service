@@ -223,7 +223,9 @@ function updateJobRow(row, job) {
   const title = job.title || job.track_id || job.id;
   field(".job-title").textContent = title;
   const bitrate = job.bitrate > 0 ? job.bitrate + " kbps" : "";
-  field(".job-detail").textContent = [job.artist, job.source, bitrate].filter(Boolean).join(" · ");
+  const quality = job.requested_quality && (job.status === "failed" || job.requested_quality < 999)
+    ? `请求档位 ${job.requested_quality}` : "";
+  field(".job-detail").textContent = [job.artist, job.source, bitrate, quality].filter(Boolean).join(" · ");
   const status = field(".job-status");
   status.className = "job-status";
   if (Object.hasOwn(statuses, job.status)) status.classList.add(job.status === "downloading" ? "active" : job.status);
@@ -253,12 +255,21 @@ function updateJobRow(row, job) {
   transition.hidden = !transition.dataset.action;
   field('[data-action="cancel"]').hidden = !Object.hasOwn(statuses, job.status) ||
     ["done", "failed", "cancelled"].includes(job.status);
-  for (const button of row.querySelectorAll(".job-action:not([hidden])")) {
+  for (const button of row.querySelectorAll(".job-action:not(.job-lower-action):not([hidden])")) {
     const action = button.dataset.action;
     button.textContent = actionLabels[action];
     button.setAttribute("aria-label", actionLabels[action] + " " + title);
     button.disabled = editingQueue;
   }
+  const lower = field(".job-lower-action");
+  lower.hidden = transition.dataset.action !== "retry" || !job.next_lower_quality;
+  if (!lower.hidden) {
+    const label = `以更低的音质重试（${job.next_lower_quality}）`;
+    lower.textContent = label;
+    lower.setAttribute("aria-label", `${label} ${title}`);
+    lower.disabled = editingQueue;
+  }
+  row.dataset.retryCount = job.retry_count ?? 0;
 }
 
 function renderJobs(jobs) {
@@ -399,7 +410,12 @@ $("jobs-list").addEventListener("click", event => {
     }
     return;
   }
-  const confirmation = {pause: "任务已暂停。", resume: "任务已恢复排队。", retry: "任务已重新排队。", cancel: "任务已取消。"};
+  if (action === "retry" || action === "retry-lower") {
+    const body = {lower_quality: action === "retry-lower", retry_count: Number(row.dataset.retryCount)};
+    changeQueue(path + "/retry", {method: "POST", body}, result => `已按 ${result.requested_quality} 档重新排队。`);
+    return;
+  }
+  const confirmation = {pause: "任务已暂停。", resume: "任务已恢复排队。", cancel: "任务已取消。"};
   changeQueue(path + "/" + action, {method: "POST"}, () => confirmation[action]);
 });
 $("settings-form").addEventListener("input", () => {

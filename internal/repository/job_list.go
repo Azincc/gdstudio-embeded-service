@@ -12,10 +12,15 @@ type JobPage struct {
 }
 
 // FindPage reads the page, filtered total and optional global counts from one snapshot.
-func (r *JobRepository) FindPage(status string, limit, offset int, includeCounts bool) (JobPage, error) {
+func (r *JobRepository) FindPage(library, status string, limit, offset int, includeCounts bool) (JobPage, error) {
 	var page JobPage
 	err := r.db.Transaction(func(tx *gorm.DB) error {
-		query := tx.Model(&model.Job{})
+		scope := tx.Model(&model.Job{})
+		if library != "" {
+			scope = scope.Where("library_id = ?", library)
+		}
+		scope = scope.Session(&gorm.Session{})
+		query := scope
 		if status != "" {
 			query = query.Where("status = ?", status)
 		}
@@ -24,7 +29,7 @@ func (r *JobRepository) FindPage(status string, limit, offset int, includeCounts
 				Status string
 				Count  int64
 			}
-			if err := tx.Model(&model.Job{}).Select("status, COUNT(*) AS count").Group("status").Scan(&counts).Error; err != nil {
+			if err := scope.Select("status, COUNT(*) AS count").Group("status").Scan(&counts).Error; err != nil {
 				return err
 			}
 			page.StatusCounts = make(map[string]int64, len(counts))

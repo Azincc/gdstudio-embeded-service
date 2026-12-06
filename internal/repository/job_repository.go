@@ -113,23 +113,41 @@ func (r *JobRepository) Resume(id string) error {
 	return r.transitionResult(result, id, model.JobStatusQueued)
 }
 
-// ResetForRetry 把失败任务重新放回队列，同时保留传输断点。
-func (r *JobRepository) ResetForRetry(id string) error {
+// ResetForRetry requeues a failed job at its current tier or one tier lower.
+func (r *JobRepository) ResetForRetry(id string, lowerQuality bool, expectedRetryCount *int) (int, error) {
+	job, err := r.FindByID(id)
+	if err != nil {
+		return 0, err
+	}
+	if job.Status != model.JobStatusFailed || (expectedRetryCount != nil && job.RetryCount != *expectedRetryCount) {
+		return 0, ErrJobStateConflict
+	}
 	now := time.Now()
+	updates := map[string]interface{}{
+		"status":                 model.JobStatusQueued,
+		"error":                  "",
+		"message":                "retrying",
+		"speed_bytes_per_second": 0,
+		"retry_count":            gorm.Expr("retry_count + 1"),
+		"last_retry_at":          now,
+		"lease_owner":            "",
+		"lease_expires_at":       nil,
+		"updated_at":             now,
+	}
+	quality := model.RequestedDownloadQuality(job.Quality)
+	if lowerQuality {
+		quality = model.LowerDownloadQuality(job.Quality)
+		if quality == 0 {
+			return 0, ErrLowestQuality
+		}
+		updates["quality"] = fmt.Sprint(quality)
+		updates["progress"], updates["completed_bytes"], updates["total_bytes"] = 0, 0, 0
+		updates["bitrate"], updates["file_path"], updates["file_size"] = 0, "", 0
+	}
 	result := r.db.Model(&model.Job{}).
-		Where("id = ? AND status = ?", id, model.JobStatusFailed).
-		Updates(map[string]interface{}{
-			"status":                 model.JobStatusQueued,
-			"error":                  "",
-			"message":                "retrying",
-			"speed_bytes_per_second": 0,
-			"retry_count":            gorm.Expr("retry_count + 1"),
-			"last_retry_at":          now,
-			"lease_owner":            "",
-			"lease_expires_at":       nil,
-			"updated_at":             now,
-		})
-	return r.transitionResult(result, id, "")
+		Where("id = ? AND status = ? AND retry_count = ?", id, model.JobStatusFailed, job.RetryCount).
+		Updates(updates)
+	return quality, r.transitionResult(result, id, "")
 }
 
 // Cancel 将非终态任务原子标记为取消，并立即撤销其租约。
@@ -175,6 +193,20 @@ func (r *JobRepository) LeaseActive(id, owner string) (bool, error) {
 	var count int64
 	err := r.activeLease(id, owner).Count(&count).Error
 	return count != 0, err
+}
+
+// WithMoveLock serializes the final filesystem renames and reservation cleanup
+// with lease changes in other worker/API processes. Callers do all copying and
+// content verification before entering this short critical section.
+func (r *JobRepository) WithMoveLock(fn func(*JobRepository) error) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		// SQLite reserves the writer lock on the first write statement, even
+		// when no row matches. No job or timestamp needs to be modified.
+		if err := tx.Exec("UPDATE jobs SET status = status WHERE 0").Error; err != nil {
+			return err
+		}
+		return fn(NewJobRepository(tx))
+	})
 }
 
 // UpdateStatus 更新租约持有者所处理任务的状态。
@@ -356,7 +388,7 @@ func InitDB(db *gorm.DB) error {
 	if err := db.Exec("CREATE TABLE IF NOT EXISTS embed_schema_migrations (version INTEGER PRIMARY KEY)").Error; err != nil {
 		return err
 	}
-	const schemaVersion = 1 // Increment when the job schema or its indexes change.
+	const schemaVersion = 2 // Increment when the job schema or its indexes change.
 	return db.Transaction(func(tx *gorm.DB) error {
 		claimed := tx.Exec("INSERT INTO embed_schema_migrations(version) VALUES (?) ON CONFLICT(version) DO NOTHING", schemaVersion)
 		if claimed.Error != nil || claimed.RowsAffected == 0 {
@@ -368,7 +400,7 @@ func InitDB(db *gorm.DB) error {
 
 func migrateJobTables(db *gorm.DB) error {
 	// 自动迁移表结构
-	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}); err != nil {
+	if err := db.AutoMigrate(&model.Job{}, &model.MetadataJob{}, &model.MetadataCandidatesJob{}, &model.PlaylistImport{}); err != nil {
 		return fmt.Errorf("failed to migrate database: %w", err)
 	}
 

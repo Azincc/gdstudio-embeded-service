@@ -62,6 +62,14 @@ func (s StorageConfig) LibraryPath(id, path string) (string, error) {
 		path = filepath.Join(root, filepath.FromSlash(path))
 	}
 	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		// Navidrome may report a canonical absolute path for a symlinked mount.
+		realRoot, resolveErr := filepath.EvalSymlinks(root)
+		if resolveErr != nil {
+			return "", fmt.Errorf("song path escapes music dir")
+		}
+		rel, err = filepath.Rel(realRoot, path)
+	}
 	if err != nil || !filepath.IsLocal(rel) || rel == "." {
 		return "", fmt.Errorf("song path escapes music dir")
 	}

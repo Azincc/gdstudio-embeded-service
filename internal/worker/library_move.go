@@ -197,23 +197,23 @@ func (m *libraryMove) prepare(ctx context.Context) error {
 // Check the whole set before publishing. An existing destination is ours only
 // when the job's prepared name was consumed and its contents still match the
 // retained source, or a link-based publication stopped before unlinking it.
-func (m *libraryMove) publish(ctx context.Context) error {
+func (m *libraryMove) pendingFiles(ctx context.Context) ([]moveFile, error) {
 	if err := m.checkSiblings(); err != nil {
-		return err
+		return nil, err
 	}
 	var pending []moveFile
 	for _, file := range m.files {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		staged := filepath.Join(m.readyDir, file.stagedName)
 		stageInfo, stageErr := regularMoveFile(staged)
 		if stageErr != nil && !errors.Is(stageErr, os.ErrNotExist) {
-			return stageErr
+			return nil, stageErr
 		}
 		if m.recovering && stageErr == nil {
 			if err := verifyMoveContents(ctx, file.source, staged, stageInfo); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		destInfo, destErr := regularMoveFile(file.target)
@@ -221,17 +221,21 @@ func (m *libraryMove) publish(ctx context.Context) error {
 		case errors.Is(destErr, os.ErrNotExist) && stageErr == nil:
 			pending = append(pending, file)
 		case destErr != nil:
-			return destErr
+			return nil, destErr
 		case stageErr == nil:
 			if !os.SameFile(stageInfo, destInfo) {
-				return fmt.Errorf("%s: %w", file.target, os.ErrExist)
+				return nil, fmt.Errorf("%s: %w", file.target, os.ErrExist)
 			}
 		default:
 			if err := verifyMoveContents(ctx, file.source, file.target, destInfo); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
+	return pending, nil
+}
+
+func (m *libraryMove) publish(ctx context.Context, pending []moveFile) error {
 	for _, file := range pending {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -298,6 +302,38 @@ func (m *libraryMove) releaseStaging() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Reconstruct only the paths in our on-disk manifest format. A reservation
+// with missing parts may have been partly published and must be preserved.
+func preparedMoveAt(target string) (*libraryMove, error) {
+	dir := moveDirectory(target)
+	data, err := readMoveManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) < 3 || len(lines) > 5 || lines[0] == "" || !filepath.IsLocal(lines[1]) ||
+		filepath.Base(lines[1]) != lines[1] || lines[2] != "audio.part" {
+		return nil, fmt.Errorf("invalid move manifest in %s", dir)
+	}
+	audio := filepath.Join(filepath.Dir(dir), lines[1])
+	if moveDirectory(audio) != dir {
+		return nil, fmt.Errorf("unexpected move destination in %s", dir)
+	}
+	m := &libraryMove{jobID: lines[0], readyDir: dir, prepared: true}
+	for _, part := range lines[2:] {
+		path := audio
+		switch part {
+		case "audio.part":
+		case "lrc.part", "nfo.part":
+			path = strings.TrimSuffix(audio, filepath.Ext(audio)) + "." + strings.TrimSuffix(part, ".part")
+		default:
+			return nil, fmt.Errorf("invalid staged filename in %s", dir)
+		}
+		m.files = append(m.files, moveFile{target: path, stagedName: part})
+	}
+	return m, nil
 }
 
 // After a collision, the alternate name is safe only if no name in this set

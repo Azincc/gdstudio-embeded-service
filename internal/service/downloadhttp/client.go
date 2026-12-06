@@ -3,6 +3,7 @@ package downloadhttp
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,13 @@ func NewClient(hosts []string) *http.Client {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	// A proxy would resolve the target independently of the checked dialer.
 	base.Proxy = nil
+	// Concurrent audio ranges need independent connections to the CDN.
+	base.ForceAttemptHTTP2 = false
+	base.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{}
+	}
+	base.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	dialer := &net.Dialer{
 		Timeout: 30 * time.Second, KeepAlive: 30 * time.Second,
 		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {

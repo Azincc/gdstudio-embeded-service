@@ -4,6 +4,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,5 +68,56 @@ func TestMovingCollisionStoresAlternateAndReclaimsIt(t *testing.T) {
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
 			t.Fatalf("%s: got %q, err=%v", path, got, err)
 		}
+	}
+}
+
+func TestCancelledAndOrphanedMovesReleaseThePreferredName(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "jobs.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := db.AutoMigrate(&model.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	task := &DownloadTask{repo: repository.NewJobRepository(db)}
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	source := filepath.Join(t.TempDir(), "audio.mp3")
+	if err := os.WriteFile(source, []byte("audio"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled := &model.Job{ID: "old", IdempotencyKey: "old", Status: model.JobStatusCancelled}
+	if err := task.repo.Create(cancelled); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := task.publishLibraryMove(ctx, PayloadFromJob(cancelled), source, target); !errors.Is(err, repository.ErrLeaseLost) {
+		t.Fatalf("cancelled move: %v", err)
+	}
+	if _, err := os.Stat(moveDirectory(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled staging directory: %v", err)
+	}
+
+	orphan, err := newLibraryMove(source, target, "deleted-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orphan.prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	active := &model.Job{ID: "current", IdempotencyKey: "current", Status: model.JobStatusMoving, LeaseOwner: "worker"}
+	if err := task.repo.Create(active); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.publishLibraryMove(ctx, PayloadFromJob(active), source, target); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "audio" {
+		t.Fatalf("preferred target: %q (%v)", got, err)
 	}
 }

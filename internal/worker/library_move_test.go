@@ -50,7 +50,11 @@ func TestLibraryMoveRecoversOnlyItsOwnPublication(t *testing.T) {
 	if err := recovered.prepare(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := recovered.publish(ctx); err != nil {
+	pending, err := recovered.pendingFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recovered.publish(ctx, pending); err != nil {
 		t.Fatal(err)
 	}
 	if err := recovered.cleanup(); err != nil {
@@ -80,7 +84,7 @@ func TestLibraryMoveKeepsRacingTargetAndCancelledCopyPrivate(t *testing.T) {
 	if err := os.WriteFile(dst, []byte("existing track"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := move.publish(context.Background()); !errors.Is(err, os.ErrExist) {
+	if _, err := move.pendingFiles(context.Background()); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("expected collision, got %v", err)
 	}
 	if data, err := os.ReadFile(dst); err != nil || string(data) != "existing track" {

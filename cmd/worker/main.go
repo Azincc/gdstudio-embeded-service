@@ -116,11 +116,12 @@ func run(cfg *config.Config, log *zap.Logger) error {
 		log,
 		cfg.Worker.PollInterval,
 	)
+	playlistImports := worker.NewPlaylistImportRunner(repository.NewPlaylistImportRepository(db), jobRepo, naviClient, cfg.Storage, log)
 
 	candidatesRunner := worker.NewCandidatesRunner(repository.NewMetadataCandidatesJobRepository(db), metadataResolver, log)
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		candidatesRunner.Run(ctx, cfg.Worker.MaxConcurrent, cfg.Worker.PollInterval)
@@ -132,6 +133,10 @@ func run(cfg *config.Config, log *zap.Logger) error {
 	go func() {
 		defer wg.Done()
 		metadataRunner.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		playlistImports.Run(ctx)
 	}()
 
 	log.Info("worker started", zap.Int("concurrency", cfg.Worker.MaxConcurrent))

@@ -2,25 +2,79 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/azin/gdstudio-embed-service/internal/config"
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"github.com/azin/gdstudio-embed-service/internal/service/gdstudio"
 	"github.com/azin/gdstudio-embed-service/internal/service/tagger"
 	"go.uber.org/zap"
 )
 
-func TestLosslessBitrateCandidates(t *testing.T) {
-	task := &DownloadTask{}
-	want := []int{999, 740, 320, 192, 128}
-	for _, quality := range []string{"best", "lossless"} {
-		if got := task.getBitrateCandidates(quality); !slices.Equal(got, want) {
-			t.Errorf("getBitrateCandidates(%q) = %v, want %v", quality, got, want)
-		}
+func TestResolveAudioStaysOnRequestedQuality(t *testing.T) {
+	const (
+		flac  = `{"url":"https://cdn.test/song.flac","br":652}`
+		mp3   = `{"url":"https://cdn.test/song.mp3","br":192}`
+		empty = `{"url":"","br":0,"size":0}`
+	)
+	for _, tc := range []struct {
+		name string
+		tier string
+		hits []string
+		body []string
+		want string
+		kbps int
+	}{
+		{"retry 503 at 999", "low", []string{"999", "999"}, []string{"503", flac}, "flac", 652},
+		{"503 persists", "999", []string{"999", "999"}, []string{"503", "503"}, "", 0},
+		{"use the link returned by 999", "best", []string{"999"}, []string{mp3}, "mp3", 192},
+		{"999 unavailable", "999", []string{"999", "999"}, []string{empty, empty}, "", 0},
+		{"manual lower tier unavailable", "740", []string{"740", "740"}, []string{empty, empty}, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits []string
+			var mu sync.Mutex
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				index := len(hits)
+				hits = append(hits, r.URL.Query().Get("br"))
+				if index >= len(tc.body) || tc.body[index] == "503" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, tc.body[index])
+			}))
+			defer server.Close()
+			logger := zap.NewNop()
+			task := &DownloadTask{
+				gdClient: gdstudio.NewClient(&config.GDStudioConfig{BaseURL: server.URL, RetryCount: 1}, logger, "test"),
+				logger:   logger,
+			}
+			payload := PayloadFromJob(&model.Job{Quality: tc.tier, Source: "netease", TrackID: "test-job"})
+			result, err := task.resolveAudio(context.Background(), payload)
+			if tc.want == "" {
+				if err == nil || result != nil {
+					t.Fatalf("expected lookup failure, got %+v (%v)", result, err)
+				}
+			} else if err != nil || result == nil || result.Extension != tc.want || result.Bitrate != tc.kbps {
+				t.Fatalf("expected %s at %d kbps, got %+v (%v)", tc.want, tc.kbps, result, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(hits, tc.hits) {
+				t.Fatalf("quality requests = %v, want %v", hits, tc.hits)
+			}
+		})
 	}
 }
 
