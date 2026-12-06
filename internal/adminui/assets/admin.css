@@ -30,7 +30,7 @@ body { margin: 0; }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
-button, input { border-radius: 8px; }
+button, input, select { border-radius: 8px; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 ::selection { background: var(--tint); color: var(--ink); }
 h1, p { margin: 0; }
@@ -65,9 +65,9 @@ h1:focus { outline: 0; }
 .login-panel form { margin-top: 32px; }
 .login-panel .primary { width: 100%; margin-top: 20px; }
 label { display: block; font-weight: 620; font-size: .9rem; margin-bottom: 7px; }
-input:not([type="checkbox"]) { display: block; width: 100%; min-width: 0; color: var(--ink); border: 1px solid var(--control); background: var(--surface); padding: 10px 12px; line-height: 1.45; }
+input:not([type="checkbox"]), .field select { display: block; width: 100%; min-width: 0; color: var(--ink); border: 1px solid var(--control); background: var(--surface); padding: 10px 12px; line-height: 1.45; }
 input::placeholder { color: var(--muted); opacity: 1; }
-input:disabled { opacity: .65; }
+input:disabled, .field select:disabled { opacity: .65; }
 .workspace { display: grid; grid-template-columns: 168px minmax(0, 1fr); column-gap: clamp(24px, 5vw, 68px); }
 .sidebar { padding-top: 43px; }
 .main-nav { position: sticky; top: 20px; display: grid; gap: 5px; }

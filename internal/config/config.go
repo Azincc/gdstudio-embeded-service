@@ -11,15 +11,17 @@ import (
 
 // Config 应用配置
 type Config struct {
-	Server    ServerConfig    `mapstructure:"server"`
-	GDStudio  GDStudioConfig  `mapstructure:"gdstudio"`
-	Navidrome NavidromeConfig `mapstructure:"navidrome"`
-	Storage   StorageConfig   `mapstructure:"storage"`
-	Worker    WorkerConfig    `mapstructure:"worker"`
-	Database  DatabaseConfig  `mapstructure:"database"`
-	Security  SecurityConfig  `mapstructure:"security"`
-	Logging   LoggingConfig   `mapstructure:"logging"`
-	Metrics   MetricsConfig   `mapstructure:"metrics"`
+	Server           ServerConfig          `mapstructure:"server"`
+	GDStudio         GDStudioConfig        `mapstructure:"gdstudio"`
+	NeteaseEnhanced  NeteaseEnhancedConfig `mapstructure:"netease_enhanced"`
+	Navidrome        NavidromeConfig       `mapstructure:"navidrome"`
+	Storage          StorageConfig         `mapstructure:"storage"`
+	Worker           WorkerConfig          `mapstructure:"worker"`
+	Database         DatabaseConfig        `mapstructure:"database"`
+	Security         SecurityConfig        `mapstructure:"security"`
+	Logging          LoggingConfig         `mapstructure:"logging"`
+	Metrics          MetricsConfig         `mapstructure:"metrics"`
+	downloadProvider string
 }
 
 type ServerConfig struct {
@@ -31,6 +33,10 @@ type GDStudioConfig struct {
 	BaseURL    string        `mapstructure:"base_url"`
 	Timeout    time.Duration `mapstructure:"timeout"`
 	RetryCount int           `mapstructure:"retry_count"`
+}
+
+type NeteaseEnhancedConfig struct {
+	BaseURL string `mapstructure:"base_url"`
 }
 
 type NavidromeConfig struct {
@@ -123,6 +129,7 @@ func Load(configPath string) (*Config, error) {
 	// 环境变量覆盖
 	v.BindEnv("server.port", "PORT")
 	v.BindEnv("gdstudio.base_url", "GD_API_BASE")
+	v.BindEnv("netease_enhanced.base_url", "NETEASE_ENHANCED_BASE_URL")
 	v.BindEnv("navidrome.base_url", "NAVIDROME_BASE_URL")
 	v.BindEnv("navidrome.username", "NAVIDROME_USER")
 	v.BindEnv("navidrome.password", "NAVIDROME_PASSWORD")
@@ -171,6 +178,15 @@ func Load(configPath string) (*Config, error) {
 	}
 	if (cfg.Navidrome.Token == "") != (cfg.Navidrome.Salt == "") {
 		return nil, errors.New("navidrome.token and navidrome.salt must be configured together")
+	}
+	if raw := strings.TrimSpace(cfg.NeteaseEnhanced.BaseURL); raw != "" {
+		baseURL, ok := cleanBaseURL(raw)
+		if !ok {
+			return nil, errors.New("netease_enhanced.base_url must be an HTTP(S) address without credentials, query or fragment")
+		}
+		cfg.NeteaseEnhanced.BaseURL = baseURL
+	} else {
+		cfg.NeteaseEnhanced.BaseURL = ""
 	}
 
 	// 应用默认值

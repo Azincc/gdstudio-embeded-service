@@ -39,6 +39,7 @@ type DownloadPayload struct {
 	Quality       string `json:"quality"`
 	LeaseOwner    string `json:"-"`
 	resolvedAudio *gdstudio.URLResult
+	downloadLinks *gdstudio.DownloadLinks
 }
 
 // DownloadTask 下载任务处理器
@@ -306,7 +307,12 @@ func (t *DownloadTask) stageResolve(ctx context.Context, payload *DownloadPayloa
 
 func (t *DownloadTask) resolveAudio(ctx context.Context, payload *DownloadPayload) (*gdstudio.URLResult, error) {
 	quality := model.RequestedDownloadQuality(payload.Quality)
-	result, err := t.gdClient.ResolveURLContext(ctx, payload.Source, payload.TrackID, quality)
+	links, err := t.gdClient.DownloadLinks(ctx, payload.Source, payload.TrackID, quality)
+	if err != nil {
+		return nil, err
+	}
+	payload.downloadLinks = links
+	result, err := links.Next(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve audio at br=%d: %w", quality, err)
 	}
@@ -325,18 +331,13 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 	if payload.resolvedAudio == nil || payload.resolvedAudio.URL == "" {
 		return fmt.Errorf("download url not found")
 	}
-	downloadURL := payload.resolvedAudio.URL
-
 	// 创建临时目录
 	workDir := filepath.Join(t.cfg.Storage.WorkDir, job.ID)
 	if err := os.MkdirAll(workDir, 0755); err != nil {
 		return fmt.Errorf("failed to create work dir: %w", err)
 	}
 
-	tempFilePath := filepath.Join(workDir, "audio."+payload.resolvedAudio.Extension)
-
-	// 下载文件
-	size, err := downloadAudio(ctx, t.gdClient.DownloadClient(), downloadURL, tempFilePath, func(done, total, speed int64) error {
+	tempFilePath, size, err := t.downloadFromProviders(ctx, payload, workDir, func(done, total, speed int64) error {
 		percent := 0
 		if total > 0 {
 			percent = min(100, int(float64(done)/float64(total)*100))
@@ -356,6 +357,7 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 
 	job.FilePath = tempFilePath
 	job.FileSize = size
+	job.Bitrate = payload.resolvedAudio.Bitrate
 
 	if err := t.repo.UpdateLeased(job, payload.LeaseOwner); err != nil {
 		return fmt.Errorf("failed to update job: %w", err)
@@ -370,6 +372,53 @@ func (t *DownloadTask) stageDownload(ctx context.Context, payload *DownloadPaylo
 		zap.Int64("size", job.FileSize))
 
 	return nil
+}
+
+func (t *DownloadTask) downloadFromProviders(ctx context.Context, payload *DownloadPayload, workDir string, progress transferProgress) (string, int64, error) {
+	// A failed database write (including pause or loss of a lease) must stop
+	// immediately. Only a failed provider request or unusable media can fall back.
+	var progressFailure = errors.New("update download progress")
+	report := func(done, total, speed int64) error {
+		if err := progress(done, total, speed); err != nil {
+			return fmt.Errorf("%w: %w", progressFailure, err)
+		}
+		return nil
+	}
+	var failures []error
+	for {
+		audio := payload.resolvedAudio
+		path := filepath.Join(workDir, "audio."+audio.Extension)
+		size, err := downloadAudio(ctx, t.gdClient.DownloadClient(), audio.URL, path, report)
+		if err == nil {
+			// GD sizes are estimates. The enhanced API supplies an exact byte count.
+			if audio.Provider == config.DownloadProviderNeteaseEnhanced && audio.Size > 0 && size != audio.Size {
+				err = fmt.Errorf("download API reported %d bytes, received %d", audio.Size, size)
+			} else {
+				_, err = audioExtension(path)
+			}
+			if err == nil {
+				return path, size, nil
+			}
+			if removeErr := os.Remove(path); removeErr != nil {
+				return "", 0, errors.Join(err, removeErr)
+			}
+		}
+		var pathErr *os.PathError
+		var linkErr *os.LinkError
+		if ctx.Err() != nil || errors.Is(err, progressFailure) || errors.As(err, &pathErr) || errors.As(err, &linkErr) {
+			return "", 0, err
+		}
+		failures = append(failures, fmt.Errorf("%s media: %w", audio.Provider, err))
+		if !payload.downloadLinks.HasNext() {
+			return "", 0, errors.Join(failures...)
+		}
+		t.logger.Warn("audio transfer failed, trying next provider", zap.String("provider", audio.Provider),
+			zap.String("job_id", payload.JobID), zap.String("track_id", payload.TrackID))
+		payload.resolvedAudio, err = payload.downloadLinks.Next(ctx)
+		if err != nil {
+			return "", 0, errors.Join(append(failures, err)...)
+		}
+	}
 }
 
 // stageTagging 阶段3：写入标签

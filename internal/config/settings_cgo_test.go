@@ -87,3 +87,68 @@ func TestSettingsPersistWithoutSavingInheritedSecrets(t *testing.T) {
 		t.Fatalf("saved overrides and current deployment defaults must survive restart: view=%+v err=%v", view, err)
 	}
 }
+
+func TestDownloadProviderHotSwitchOnExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "embed.db")
+	openDB := func() *gorm.DB {
+		t.Helper()
+		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return db
+	}
+	db := openDB()
+	// Settings saved by a version without provider selection.
+	if err := db.Exec(`CREATE TABLE embed_settings (
+		id INTEGER PRIMARY KEY, gd_base_url TEXT, navidrome_base_url TEXT, navidrome_username TEXT,
+		navidrome_password TEXT, music_dir TEXT, max_concurrent INTEGER, poll_interval TEXT, download_timeout TEXT
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO embed_settings (id, max_concurrent) VALUES (1, 4)").Error; err != nil {
+		t.Fatal(err)
+	}
+	deployment := Config{NeteaseEnhanced: NeteaseEnhancedConfig{BaseURL: "http://ncm-api:3000"}}
+	load := func(db *gorm.DB, cfg Config) *SettingsStore {
+		t.Helper()
+		store, err := LoadSettings(db, &cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	api, worker := load(db, deployment), load(openDB(), deployment)
+	ctx := context.Background()
+	view, err := api.Get(ctx)
+	if err != nil || view.DownloadProvider != DownloadProviderGDStudio || !view.NeteaseEnhancedConfigured || view.MaxConcurrent != 4 {
+		t.Fatalf("legacy settings migration: view=%+v err=%v", view, err)
+	}
+	preferred := DownloadProviderNeteaseEnhanced
+	view, err = api.Update(ctx, SettingsPatch{DownloadProvider: &preferred})
+	if err != nil || view.DownloadProvider != preferred || view.RestartRequired {
+		t.Fatalf("saving live preference: view=%+v err=%v", view, err)
+	}
+	for _, store := range []*SettingsStore{worker, load(openDB(), deployment)} {
+		if got, err := store.DownloadProvider(ctx); err != nil || got != preferred {
+			t.Fatalf("worker read %q, want %q: %v", got, preferred, err)
+		}
+	}
+	bad := "unknown"
+	if _, err := api.Update(ctx, SettingsPatch{DownloadProvider: &bad}); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("invalid provider: %v", err)
+	}
+	disabled := load(db, Config{})
+	view, err = disabled.Get(ctx)
+	if err != nil || view.NeteaseEnhancedConfigured || view.DownloadProvider != DownloadProviderGDStudio {
+		t.Fatalf("without deployment endpoint: view=%+v err=%v", view, err)
+	}
+	if _, err := disabled.Update(ctx, SettingsPatch{DownloadProvider: &preferred}); !errors.Is(err, ErrInvalidSettings) {
+		t.Fatalf("selecting unconfigured provider: %v", err)
+	}
+}

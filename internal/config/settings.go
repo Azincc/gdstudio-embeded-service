@@ -15,21 +15,29 @@ import (
 
 var ErrInvalidSettings = errors.New("配置无效")
 
+const (
+	DownloadProviderGDStudio        = "gdstudio"
+	DownloadProviderNeteaseEnhanced = "netease_enhanced"
+)
+
 type SettingsView struct {
-	GDBaseURL            string `json:"gd_base_url"`
-	NavidromeBaseURL     string `json:"navidrome_base_url"`
-	NavidromeUsername    string `json:"navidrome_username"`
-	NavidromePasswordSet bool   `json:"navidrome_password_set"`
-	MusicDir             string `json:"music_dir"`
-	MaxConcurrent        int    `json:"max_concurrent"`
-	PollInterval         string `json:"poll_interval"`
-	DownloadTimeout      string `json:"download_timeout"`
-	RestartRequired      bool   `json:"restart_required"`
+	GDBaseURL                 string `json:"gd_base_url"`
+	DownloadProvider          string `json:"download_provider"`
+	NeteaseEnhancedConfigured bool   `json:"netease_enhanced_configured"`
+	NavidromeBaseURL          string `json:"navidrome_base_url"`
+	NavidromeUsername         string `json:"navidrome_username"`
+	NavidromePasswordSet      bool   `json:"navidrome_password_set"`
+	MusicDir                  string `json:"music_dir"`
+	MaxConcurrent             int    `json:"max_concurrent"`
+	PollInterval              string `json:"poll_interval"`
+	DownloadTimeout           string `json:"download_timeout"`
+	RestartRequired           bool   `json:"restart_required"`
 }
 
 // Nil fields inherit deployment configuration. An explicit empty password clears it.
 type SettingsPatch struct {
 	GDBaseURL         *string `json:"gd_base_url"`
+	DownloadProvider  *string `json:"download_provider"`
 	NavidromeBaseURL  *string `json:"navidrome_base_url"`
 	NavidromeUsername *string `json:"navidrome_username"`
 	NavidromePassword *string `json:"navidrome_password"`
@@ -59,9 +67,16 @@ func LoadSettings(db *gorm.DB, cfg *Config) (*SettingsStore, error) {
 	if err := db.Exec(`CREATE TABLE IF NOT EXISTS embed_settings (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
 		gd_base_url TEXT, navidrome_base_url TEXT, navidrome_username TEXT, navidrome_password TEXT,
-		music_dir TEXT, max_concurrent INTEGER, poll_interval TEXT, download_timeout TEXT
+		music_dir TEXT, max_concurrent INTEGER, poll_interval TEXT, download_timeout TEXT, download_provider TEXT
 	)`).Error; err != nil {
 		return nil, err
+	}
+	// Existing deployments may start the API and worker on the same database concurrently.
+	migrator := db.Migrator()
+	if !migrator.HasColumn(&settingsRow{}, "DownloadProvider") {
+		if err := migrator.AddColumn(&settingsRow{}, "DownloadProvider"); err != nil && !migrator.HasColumn(&settingsRow{}, "DownloadProvider") {
+			return nil, err
+		}
 	}
 	s := &SettingsStore{db: db, base: *cfg}
 	active, err := s.read(db)
@@ -79,8 +94,12 @@ func (s *SettingsStore) read(db *gorm.DB) (Config, error) {
 		return Config{}, err
 	}
 	cfg := s.base
+	cfg.downloadProvider = DownloadProviderGDStudio
 	if err := row.SettingsPatch.apply(&cfg); err != nil {
 		return Config{}, err
+	}
+	if cfg.NeteaseEnhanced.BaseURL == "" {
+		cfg.downloadProvider = DownloadProviderGDStudio
 	}
 	// Inherited credentials follow their deployment origin, even if that origin
 	// changes after a previously saved same-origin path override.
@@ -100,6 +119,22 @@ func (s *SettingsStore) Get(ctx context.Context) (SettingsView, error) {
 	return s.view(cfg), nil
 }
 
+// DownloadProvider reads the committed choice when a worker starts a download.
+// API and worker may be separate processes with their own SettingsStore.
+func (s *SettingsStore) DownloadProvider(ctx context.Context) (string, error) {
+	if s.base.NeteaseEnhanced.BaseURL == "" {
+		return DownloadProviderGDStudio, nil
+	}
+	var row settingsRow
+	if err := s.db.WithContext(ctx).Select("download_provider").Where("id = 1").Limit(1).Find(&row).Error; err != nil {
+		return "", err
+	}
+	if row.DownloadProvider == nil {
+		return DownloadProviderGDStudio, nil
+	}
+	return *row.DownloadProvider, nil
+}
+
 func (s *SettingsStore) Update(ctx context.Context, patch SettingsPatch) (SettingsView, error) {
 	var view SettingsView
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -112,6 +147,9 @@ func (s *SettingsStore) Update(ctx context.Context, patch SettingsPatch) (Settin
 			return err
 		}
 		previous := cfg.Navidrome
+		if patch.DownloadProvider != nil && *patch.DownloadProvider == DownloadProviderNeteaseEnhanced && cfg.NeteaseEnhanced.BaseURL == "" {
+			return fmt.Errorf("%w：请先在部署环境中配置网易云增强 API 地址", ErrInvalidSettings)
+		}
 		if err := patch.apply(&cfg); err != nil {
 			return err
 		}
@@ -133,20 +171,30 @@ func (s *SettingsStore) Update(ctx context.Context, patch SettingsPatch) (Settin
 
 func (s *SettingsStore) view(cfg Config) SettingsView {
 	return SettingsView{
-		GDBaseURL:            publicBaseURL(cfg.GDStudio.BaseURL),
-		NavidromeBaseURL:     publicBaseURL(cfg.Navidrome.BaseURL),
-		NavidromeUsername:    cfg.Navidrome.Username,
-		NavidromePasswordSet: cfg.Navidrome.Password != "" || cfg.Navidrome.Token != "",
-		MusicDir:             cfg.Storage.MusicDir,
-		MaxConcurrent:        cfg.Worker.MaxConcurrent,
-		PollInterval:         cfg.Worker.PollInterval.String(),
-		DownloadTimeout:      cfg.Worker.DownloadTimeout.String(),
+		GDBaseURL:                 publicBaseURL(cfg.GDStudio.BaseURL),
+		DownloadProvider:          cfg.downloadProvider,
+		NeteaseEnhancedConfigured: cfg.NeteaseEnhanced.BaseURL != "",
+		NavidromeBaseURL:          publicBaseURL(cfg.Navidrome.BaseURL),
+		NavidromeUsername:         cfg.Navidrome.Username,
+		NavidromePasswordSet:      cfg.Navidrome.Password != "" || cfg.Navidrome.Token != "",
+		MusicDir:                  cfg.Storage.MusicDir,
+		MaxConcurrent:             cfg.Worker.MaxConcurrent,
+		PollInterval:              cfg.Worker.PollInterval.String(),
+		DownloadTimeout:           cfg.Worker.DownloadTimeout.String(),
 		RestartRequired: cfg.GDStudio.BaseURL != s.active.GDStudio.BaseURL || cfg.Navidrome != s.active.Navidrome ||
 			cfg.Storage.MusicDir != s.active.Storage.MusicDir || cfg.Worker != s.active.Worker,
 	}
 }
 
 func (p SettingsPatch) apply(cfg *Config) error {
+	if p.DownloadProvider != nil {
+		switch *p.DownloadProvider {
+		case DownloadProviderGDStudio, DownloadProviderNeteaseEnhanced:
+			cfg.downloadProvider = *p.DownloadProvider
+		default:
+			return fmt.Errorf("%w：未知的网易云下载接口", ErrInvalidSettings)
+		}
+	}
 	for _, field := range []struct {
 		value  *string
 		target *string
@@ -158,13 +206,11 @@ func (p SettingsPatch) apply(cfg *Config) error {
 		if field.value == nil {
 			continue
 		}
-		raw := strings.TrimSpace(*field.value)
-		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-			u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		baseURL, ok := cleanBaseURL(*field.value)
+		if !ok {
 			return fmt.Errorf("%w：%s 地址应为不含登录信息、查询参数或片段的 HTTP(S) 地址", ErrInvalidSettings, field.label)
 		}
-		*field.target = strings.TrimRight(raw, "/")
+		*field.target = baseURL
 	}
 	if p.NavidromeUsername != nil {
 		cfg.Navidrome.Username = strings.TrimSpace(*p.NavidromeUsername)
@@ -204,6 +250,16 @@ func (p SettingsPatch) apply(cfg *Config) error {
 		*field.target = value
 	}
 	return nil
+}
+
+func cleanBaseURL(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return strings.TrimRight(raw, "/"), true
 }
 
 func publicBaseURL(raw string) string {

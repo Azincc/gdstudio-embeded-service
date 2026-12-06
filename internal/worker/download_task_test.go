@@ -78,6 +78,60 @@ func TestResolveAudioStaysOnRequestedQuality(t *testing.T) {
 	}
 }
 
+func TestDownloadTriesNextProviderAfterMediaFailure(t *testing.T) {
+	for _, firstResponse := range []string{"forbidden", "invalid audio"} {
+		t.Run(firstResponse, func(t *testing.T) {
+			goodAudio := "fLaC" + strings.Repeat("\x00", 16)
+			var mu sync.Mutex
+			var hits []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				hits = append(hits, r.URL.Path)
+				switch r.URL.Path {
+				case "/song/download/url/v1":
+					fmt.Fprintf(w, `{"code":200,"data":{"url":"http://%s/first.mp3","br":320000}}`, r.Host)
+				case "/first.mp3":
+					if firstResponse == "forbidden" {
+						http.Error(w, firstResponse, http.StatusForbidden)
+					} else {
+						fmt.Fprint(w, "<html>unavailable</html>")
+					}
+				case "/api.php":
+					fmt.Fprintf(w, `{"url":"http://%s/backup.flac","br":740}`, r.Host)
+				case "/backup.flac":
+					fmt.Fprint(w, goodAudio)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			logger := zap.NewNop()
+			client := gdstudio.NewClient(&config.GDStudioConfig{BaseURL: server.URL}, logger, "test")
+			client.ConfigureDownloadProviders(server.URL, func(context.Context) (string, error) { return config.DownloadProviderNeteaseEnhanced, nil })
+			client.DownloadClient().Transport = http.DefaultTransport // Only this test's loopback CDN.
+			task := &DownloadTask{gdClient: client, logger: logger}
+			p := &DownloadPayload{Source: "netease", TrackID: "7", Quality: "740"}
+			var err error
+			p.resolvedAudio, err = task.resolveAudio(context.Background(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, size, err := task.downloadFromProviders(context.Background(), p, t.TempDir(), func(int64, int64, int64) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, readErr := os.ReadFile(path)
+			mu.Lock()
+			defer mu.Unlock()
+			if readErr != nil || string(saved) != goodAudio || size != int64(len(goodAudio)) || p.resolvedAudio.Bitrate != 740 ||
+				!slices.Equal(hits, []string{"/song/download/url/v1", "/first.mp3", "/api.php", "/backup.flac"}) {
+				t.Fatalf("download %q, %d bytes, %v; calls %v; result %+v", path, size, readErr, hits, p.resolvedAudio)
+			}
+		})
+	}
+}
+
 func TestIdentifyAudioBeforeWritingTags(t *testing.T) {
 	id3 := "ID3\x04\x00\x00\x00\x00\x00\x04TAG!"
 	for _, tc := range []struct{ header, ext string }{

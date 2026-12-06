@@ -59,7 +59,8 @@ func run(cfg *config.Config, log *zap.Logger) error {
 	}
 	defer database.Close(db, log)
 
-	if _, err := config.LoadSettings(db, cfg); err != nil {
+	settingsStore, err := config.LoadSettings(db, cfg)
+	if err != nil {
 		return fmt.Errorf("load management settings: %w", err)
 	}
 
@@ -73,6 +74,7 @@ func run(cfg *config.Config, log *zap.Logger) error {
 	jobRepo := repository.NewJobRepository(db)
 	metadataJobRepo := repository.NewMetadataJobRepository(db)
 	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version, cfg.Security.AllowedDownloadHosts...)
+	gdClient.ConfigureDownloadProviders(cfg.NeteaseEnhanced.BaseURL, settingsStore.DownloadProvider)
 	naviClient := navidrome.NewClient(&cfg.Navidrome, log)
 	taggerService := tagger.NewTagger(log)
 

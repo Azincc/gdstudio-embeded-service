@@ -25,10 +25,13 @@ var ErrMetadataEmptyResponse = errors.New("gdmusic metadata search returned empt
 
 // Client GDStudio API 客户端
 type Client struct {
-	apiURL         string
-	client         *resty.Client
-	downloadClient *http.Client
-	logger         *zap.Logger
+	apiURL          string
+	client          *resty.Client
+	downloadClient  *http.Client
+	logger          *zap.Logger
+	enhancedBaseURL string
+	enhancedHTTP    *http.Client
+	preference      func(context.Context) (string, error)
 }
 
 // NewClient 创建客户端
@@ -43,6 +46,10 @@ func NewClient(cfg *config.GDStudioConfig, logger *zap.Logger, version string, a
 		client:         client,
 		downloadClient: downloadhttp.NewClient(allowedDownloadHosts),
 		logger:         logger,
+		enhancedHTTP: &http.Client{
+			Timeout:       cfg.Timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -55,6 +62,7 @@ type URLResult struct {
 	Bitrate   int    `json:"br"`
 	Size      int64  `json:"size"`
 	Extension string `json:"-"`
+	Provider  string `json:"-"`
 }
 
 // PicResult 封面结果
@@ -206,6 +214,14 @@ func (c *Client) ResolveURL(source, trackID string, br int) (*URLResult, error) 
 
 // ResolveURLContext 解析播放链接，并支持取消请求。
 func (c *Client) ResolveURLContext(ctx context.Context, source, trackID string, br int) (*URLResult, error) {
+	links, err := c.DownloadLinks(ctx, source, trackID, br)
+	if err != nil {
+		return nil, err
+	}
+	return links.Next(ctx)
+}
+
+func (c *Client) resolveGDURL(ctx context.Context, source, trackID string, br int) (*URLResult, error) {
 	c.logger.Info("resolving url",
 		zap.String("source", source),
 		zap.String("track_id", trackID),

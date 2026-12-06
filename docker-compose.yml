@@ -9,6 +9,7 @@ services:
     environment:
       - DATABASE_URL=file:/work/data/embed.db?_journal_mode=WAL&_busy_timeout=5000
       - GD_API_BASE=https://music-api.gdstudio.xyz
+      - NETEASE_ENHANCED_BASE_URL=http://ncm-api:3000
       - NAVIDROME_BASE_URL=${NAVIDROME_BASE_URL:-http://host.docker.internal:4533}
       - NAVIDROME_MUSIC_DIR=${NAVIDROME_MUSIC_DIR:-/tmp/music}
       - NAVIDROME_USER=${NAVIDROME_USER:-admin}
@@ -29,3 +30,15 @@ services:
       - ${NAVIDROME_MUSIC_DIR:-/tmp/music}:${NAVIDROME_MUSIC_DIR:-/tmp/music}:rw
       - ${WORK_DIR:-/tmp/embed-work}:/work:rw
     restart: unless-stopped
+
+  ncm-api:
+    image: moefurina/ncm-api:4.42.0
+    restart: unless-stopped
+    environment:
+      NETEASE_COOKIE: ${NETEASE_COOKIE:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3

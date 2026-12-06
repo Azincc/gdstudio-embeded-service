@@ -32,7 +32,7 @@ func TestSettingsPatchOnlyAcceptsEditableFields(t *testing.T) {
 	router.PATCH("/v1/settings", NewSettingsHandler(store).Update)
 	for _, body := range []string{
 		`{"navidrome_password_set":true}`, `{"api_key":"unauthorized-field"}`,
-		`{"restart_required":false}`, `null`, `{} {}`,
+		`{"restart_required":false}`, `{"netease_enhanced_base_url":"http://other.internal"}`, `null`, `{} {}`,
 	} {
 		reply := httptest.NewRecorder()
 		router.ServeHTTP(reply, httptest.NewRequest(http.MethodPatch, "/v1/settings", strings.NewReader(body)))

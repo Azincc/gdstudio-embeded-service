@@ -44,12 +44,20 @@
     </aside>
     <main class="content">
       <section id="settings-view" aria-labelledby="settings-title">
-        <div class="page-heading"><h1 id="settings-title" tabindex="-1">服务配置</h1><p class="subtitle">保存配置后，重启 Embed 服务即可应用更改。</p></div>
+        <div class="page-heading"><h1 id="settings-title" tabindex="-1">服务配置</h1><p class="subtitle">网易云下载接口顺序保存后立即生效，其他配置在重启服务后生效。</p></div>
         <p class="notice" id="restart-note" role="status" hidden>有已保存的配置正在等待重启生效。</p>
         <form id="settings-form">
           <fieldset class="config-section">
             <legend>音源</legend>
             <div class="fields">
+              <div class="field">
+                <label for="download_provider">网易云下载接口顺序</label>
+                <select id="download_provider" name="download_provider" aria-describedby="download-provider-hint">
+                  <option value="gdstudio">GD Studio 优先，网易云增强 API 备用</option>
+                  <option value="netease_enhanced">网易云增强 API 优先，GD Studio 备用</option>
+                </select>
+                <p class="hint" id="download-provider-hint"></p>
+              </div>
               <div class="field"><label for="gd_base_url">GD Studio API 地址</label><input id="gd_base_url" name="gd_base_url" type="url" required spellcheck="false" placeholder="https://music-api.gdstudio.xyz"></div>
             </div>
           </fieldset>

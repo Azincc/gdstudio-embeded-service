@@ -23,6 +23,7 @@ func TestLoadWithoutYAML(t *testing.T) {
 	t.Setenv("RATE_LIMIT_ENABLED", "true")
 	t.Setenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "7")
 	t.Setenv("API_KEY", "test-key")
+	t.Setenv("NETEASE_ENHANCED_BASE_URL", "http://ncm-api:3000/")
 	t.Setenv("SCAN_TIMEOUT", "")
 
 	cfg, err := Load("")
@@ -30,6 +31,7 @@ func TestLoadWithoutYAML(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Storage.WorkDir != dir || cfg.Navidrome.Token != "test-token" || cfg.Navidrome.Salt != "test-salt" ||
+		cfg.NeteaseEnhanced.BaseURL != "http://ncm-api:3000" ||
 		!cfg.Security.RateLimit.Enabled || cfg.Security.RateLimit.RequestsPerMinute != 7 ||
 		cfg.Worker.ScanTimeout != 5*time.Minute || len(cfg.Security.APIKeys) != 1 || cfg.Security.APIKeys[0].Key != "test-key" {
 		t.Fatal("missing environment overrides or scan timeout default")
