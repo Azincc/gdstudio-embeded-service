@@ -34,7 +34,10 @@ type neteaseTrack struct {
 		Name string `json:"name"`
 	} `json:"ar"`
 	Album struct {
-		Name string `json:"name"`
+		Name        string      `json:"name"`
+		CoverURL    string      `json:"picUrl"`
+		PicID       json.Number `json:"pic"`
+		PicIDString string      `json:"pic_str"`
 	} `json:"al"`
 	Track    int `json:"no"`
 	Duration int `json:"dt"`

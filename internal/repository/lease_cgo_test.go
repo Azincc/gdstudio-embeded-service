@@ -3,8 +3,11 @@
 package repository
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,6 +15,7 @@ import (
 	"github.com/azin/gdstudio-embed-service/internal/model"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func openLeaseTestDB(t *testing.T) *gorm.DB {
@@ -30,6 +34,26 @@ func openLeaseTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("migrate sqlite failed: %v", err)
 	}
 	return db
+}
+
+func TestPlaylistImportClaimLogsOnlyDatabaseFailures(t *testing.T) {
+	db := openLeaseTestDB(t)
+	var output bytes.Buffer
+	repo := NewPlaylistImportRepository(db.Session(&gorm.Session{
+		Logger: logger.New(log.New(&output, "", 0), logger.Config{LogLevel: logger.Error}),
+	}))
+	_, err := repo.Claim(context.Background(), "worker", time.Minute)
+	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) || output.Len() == 0 {
+		t.Fatalf("expected missing table error and log, got error %v and log %q", err, output.String())
+	}
+	if err := db.AutoMigrate(&model.PlaylistImport{}); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	batch, err := repo.Claim(context.Background(), "worker", time.Minute)
+	if batch != nil || !errors.Is(err, gorm.ErrRecordNotFound) || output.Len() != 0 {
+		t.Fatalf("idle poll: batch=%v error=%v log=%q", batch, err, output.String())
+	}
 }
 
 func TestPauseResumeFencesPartialDownload(t *testing.T) {

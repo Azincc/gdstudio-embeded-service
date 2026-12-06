@@ -67,11 +67,15 @@ func (r *PlaylistImportRepository) Claim(ctx context.Context, owner string, dura
 		Where("status IN ? AND next_check <= ? AND (lease_until IS NULL OR lease_until <= ?)",
 			[]string{model.PlaylistImportPending, model.PlaylistImportRunning}, now, now).Session(&gorm.Session{})
 	var batch model.PlaylistImport
-	if err := scope.Order("next_check").First(&batch).Error; err != nil {
-		return nil, err
+	result := scope.Order("next_check, id").Limit(1).Find(&batch)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
 	}
 	until := now.Add(duration)
-	result := scope.Where("id = ?", batch.ID).Updates(map[string]any{
+	result = scope.Where("id = ?", batch.ID).Updates(map[string]any{
 		"status": model.PlaylistImportRunning, "lease_owner": owner, "lease_until": until,
 	})
 	if result.Error != nil {

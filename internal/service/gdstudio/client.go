@@ -599,13 +599,7 @@ func (c *Client) searchTracks(ctx context.Context, source, keyword string, count
 	var result []map[string]interface{}
 	resp, err := c.client.R().
 		SetContext(ctx).
-		SetQueryParams(map[string]string{
-			"types":  "search",
-			"source": source,
-			"name":   keyword,
-			"count":  strconv.Itoa(count),
-			"pages":  "1",
-		}).
+		SetQueryParamsFromValues(gdSearchParams(source, keyword, count, 1)).
 		SetResult(&result).
 		Get(c.apiURL)
 

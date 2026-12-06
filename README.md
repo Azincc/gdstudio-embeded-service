@@ -85,13 +85,13 @@ docker-compose logs -f embed-service
 
 剩余大小至少 8 MiB、支持字节范围请求且有强 ETag 的音频，可以用四路并行下载。暂停会保留各分段，单个分段中断时从各自的断点重连。音源拒绝分段或返回不一致的数据时，服务会恢复为单路下载。
 
-Compose 内的网易云增强 API 通过 `http://ncm-api:3000` 供 Embed 访问。可在「服务配置 → 音源 → 网易云下载接口顺序」选择首选接口。新任务和重新领取的任务使用保存的顺序。网易云歌曲解析失败、音频下载失败或文件无效时，Worker 会用同一档音质尝试另一接口。其他音源以及封面和歌词继续使用 GD Studio。单独部署增强 API 时，在 Embed 配置 `NETEASE_ENHANCED_BASE_URL`。有账号下载权限需求时，可在 Compose 的 `.env` 中设置供增强 API 使用的 `NETEASE_COOKIE`。
+Compose 内的网易云增强 API 通过 `http://ncm-api:3000` 供 Embed 访问。在「服务配置 → 音源 → 网易云搜索与下载接口顺序」选择首选接口后，下一次歌曲搜索和新领取的下载任务会使用保存的顺序。Echoes 通过当前音乐库的 Embed 搜索网易云歌曲，首选接口请求失败时由 Embed 查询备用接口。下载链接解析失败、音频传输失败或文件无效时，Worker 会用同一档音质尝试另一接口。单独部署增强 API 时，在 Embed 配置 `NETEASE_ENHANCED_BASE_URL`。有账号下载权限需求时，可在 Compose 的 `.env` 中设置供增强 API 使用的 `NETEASE_COOKIE`。
 
 新任务使用 `999` 档位。失败任务可选「重试」沿用当前档位，或选「以更低的音质重试」沿 `999 → 740 → 320 → 192 → 128` 降一档后重新排队。增强 API 对应的音质依次为 `hires`、`lossless`、`exhigh`、`higher`、`standard`。任务显示最终下载的音源报告的码率。
 
 「服务配置」可修改 GD Studio 地址、Navidrome 连接、音乐目录、任务并发数、轮询间隔和下载超时。使用 Docker 时，音乐目录应填写容器内已挂载的路径。
 
-下载接口顺序保存后立即生效。其他设置在重启 Embed 容器后生效。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
+搜索与下载的接口顺序保存后立即生效。其他设置在重启 Embed 容器后生效。页面修改过的字段保存在现有 SQLite 数据库中，优先于 YAML 和环境变量。更新镜像时继续挂载同一个 `/work` 数据卷即可保留配置。Token 由部署配置管理，公开示例 Token 无法进入管理台。
 
 ### 本地开发
 
@@ -186,6 +186,10 @@ X-API-Key: your-api-key
 任务字段 `completed_bytes`、`total_bytes` 和 `speed_bytes_per_second` 分别表示已传字节数、总字节数和每秒传输字节数。`total_bytes` 大于零时可计算剩余量。
 
 使用同一 Token 调用 `POST /v1/jobs/{job_id}/pause` 可暂停排队、解析或下载中的任务。对已暂停任务调用 `POST /v1/jobs/{job_id}/resume`，对失败任务调用 `POST /v1/jobs/{job_id}/retry`，均重新进入下载队列。重试接口默认使用当前档位，传入 `{"lower_quality":true}` 可降一档。可同时传入列表里的 `retry_count`，避免对已重新排队的任务重复降档。
+
+### 搜索网易云歌曲
+
+`GET /v1/external-tracks?source=netease&query=原神&page=1&limit=20` 使用同一 `X-API-Key`。响应中的 `tracks` 是当前页的歌曲，`provider` 表示实际返回结果的接口。首页的页码为 1。
 
 ### 网易云歌单
 

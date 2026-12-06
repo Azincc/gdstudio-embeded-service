@@ -83,6 +83,7 @@ func run(cfg *config.Config, log *zap.Logger) error {
 	metadataCandidatesJobRepo := repository.NewMetadataCandidatesJobRepository(db)
 
 	gdClient := gdstudio.NewClient(&cfg.GDStudio, log, Version, cfg.Security.AllowedDownloadHosts...)
+	gdClient.ConfigureDownloadProviders(cfg.NeteaseEnhanced.BaseURL, settingsStore.DownloadProvider)
 	metadataResolver := metadata.NewResolver(cfg, gdClient, log)
 
 	// 初始化 Handler
@@ -97,7 +98,7 @@ func run(cfg *config.Config, log *zap.Logger) error {
 
 	// 设置路由
 	playlistHandler := handlers.NewPlaylistHandler(cfg.Storage, gdClient, repository.NewPlaylistImportRepository(db), log)
-	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore), playlistHandler)
+	router := api.SetupRouter(cfg, jobHandler, metadataHandler, handlers.NewSettingsHandler(settingsStore), playlistHandler, handlers.NewTrackSearchHandler(gdClient, log))
 
 	// 启动服务器
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)

@@ -122,7 +122,7 @@ function displaySettings(data) {
   provider.disabled = !data.netease_enhanced_configured;
   provider.options[0].textContent = data.netease_enhanced_configured ? "GD Studio 优先，网易云增强 API 备用" : "GD Studio";
   $("download-provider-hint").textContent = data.netease_enhanced_configured
-    ? "下载网易云歌曲时，首选接口失败后自动尝试备用接口。"
+    ? "搜索或下载网易云歌曲时，首选接口请求失败后会自动尝试备用接口。"
     : "要启用备用接口，请在部署环境中设置 NETEASE_ENHANCED_BASE_URL。";
   $("navidrome_password").value = "";
   $("clear-password").checked = false;
@@ -442,7 +442,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     if (current !== sessionId) return;
     displaySettings(saved);
     const message = Object.hasOwn(patch, "download_provider")
-      ? "下载接口顺序已生效。" + (saved.restart_required ? "其他已更改的配置将在重启后生效。" : "")
+      ? "搜索与下载的接口顺序已生效。" + (saved.restart_required ? "其他已更改的配置将在重启后生效。" : "")
       : saved.restart_required ? "配置已保存，重启后生效。" : "配置已保存。";
     showMessage("save-message", message, "success");
   } catch (error) {

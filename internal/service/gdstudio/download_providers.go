@@ -33,6 +33,14 @@ type DownloadLinks struct {
 }
 
 func (c *Client) DownloadLinks(ctx context.Context, source, trackID string, quality int) (*DownloadLinks, error) {
+	providers, err := c.providerOrder(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	return &DownloadLinks{client: c, remaining: providers, source: source, trackID: trackID, quality: quality}, nil
+}
+
+func (c *Client) providerOrder(ctx context.Context, source string) ([]string, error) {
 	providers := []string{config.DownloadProviderGDStudio}
 	if strings.EqualFold(strings.TrimSpace(source), "netease") && c.enhancedBaseURL != "" {
 		preferred := config.DownloadProviderGDStudio
@@ -40,7 +48,7 @@ func (c *Client) DownloadLinks(ctx context.Context, source, trackID string, qual
 			var err error
 			preferred, err = c.preference(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("read download provider preference: %w", err)
+				return nil, fmt.Errorf("read provider preference: %w", err)
 			}
 		}
 		providers = append(providers, config.DownloadProviderNeteaseEnhanced)
@@ -48,7 +56,7 @@ func (c *Client) DownloadLinks(ctx context.Context, source, trackID string, qual
 			providers[0], providers[1] = providers[1], providers[0]
 		}
 	}
-	return &DownloadLinks{client: c, remaining: providers, source: source, trackID: trackID, quality: quality}, nil
+	return providers, nil
 }
 
 func (l *DownloadLinks) HasNext() bool { return len(l.remaining) > 0 }
