@@ -46,26 +46,28 @@ func (c *Client) SearchExternalTracks(ctx context.Context, source, query, kind s
 		// A stalled primary must leave enough time for the other provider.
 		attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
 		var tracks []SearchTrack
-		var hasMore bool
-		if kind == "album" {
-			tracks, hasMore, err = c.searchAlbumPage(attempt, provider, source, query, page, limit)
-		} else {
-			if provider == config.DownloadProviderNeteaseEnhanced {
-				tracks, err = c.searchEnhanced(attempt, query, page, limit)
-			} else {
-				tracks, err = c.searchGD(attempt, source, query, page, limit)
-			}
-			hasMore = len(tracks) >= limit
+		switch {
+		case kind == "album":
+			tracks, err = c.searchAlbum(attempt, provider, source, query)
+		case provider == config.DownloadProviderNeteaseEnhanced:
+			tracks, err = c.searchEnhanced(attempt, query, page, limit)
+		default:
+			tracks, err = c.searchGD(attempt, source, query, page, limit)
 		}
 		cancel()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if err == nil {
-			result := &TrackSearchResult{Tracks: tracks, Provider: provider, Type: kind, HasMore: hasMore}
-			// GD sometimes reports an outage as an empty first page. A backup
-			// may still have matches. Empty subsequent pages end pagination.
-			if provider == config.DownloadProviderGDStudio && page == 1 && len(tracks) == 0 && i+1 < len(providers) {
+			result := &TrackSearchResult{Tracks: tracks, Provider: provider, Type: kind, HasMore: len(tracks) >= limit}
+			if kind == "album" {
+				start := min((page-1)*limit, len(tracks))
+				end := min(start+limit, len(tracks))
+				result.Tracks, result.HasMore = tracks[start:end], end < len(tracks)
+			}
+			// GD can signal an outage with an empty first song page or an
+			// empty full album (even when requesting its second track page).
+			if provider == config.DownloadProviderGDStudio && len(tracks) == 0 && (kind == "album" || page == 1) && i+1 < len(providers) {
 				emptyGDPage = result
 				continue
 			}

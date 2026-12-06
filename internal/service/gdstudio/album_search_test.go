@@ -31,8 +31,10 @@ func TestAlbumSearchPagesAndFailover(t *testing.T) {
 		{"past last page", enhanced, gdRows, hits, detail, 3, []string{"search", "album"}, enhanced, nil, false},
 		{"GD down", gd, "bad gateway", hits, detail, 1, []string{"gd", "search", "album"}, enhanced, []string{"31", "12"}, true},
 		{"GD empty", gd, "[]", hits, detail, 1, []string{"gd", "search", "album"}, enhanced, []string{"31", "12"}, true},
+		{"GD still empty on next page", gd, "[]", hits, detail, 2, []string{"gd", "search", "album"}, enhanced, []string{"53"}, false},
 		{"detail fails", enhanced, gdRows, hits, `{"code":404}`, 2, []string{"search", "album", "gd"}, gd, []string{"53"}, false},
 		{"GD first", gd, gdRows, hits, detail, 1, []string{"gd"}, gd, []string{"31", "12"}, true},
+		{"past last GD page", gd, gdRows, hits, detail, 3, []string{"gd"}, gd, nil, false},
 		{"no albums", enhanced, gdRows, `{"code":200,"result":{"albumCount":0}}`, "", 1, []string{"search"}, enhanced, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

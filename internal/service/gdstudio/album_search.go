@@ -14,23 +14,15 @@ import (
 
 // Both album endpoints return the track list of one album. Page that list,
 // rather than applying the requested track offset to the album search results.
-func (c *Client) searchAlbumPage(ctx context.Context, provider, source, query string, page, limit int) ([]SearchTrack, bool, error) {
-	var tracks []SearchTrack
-	var err error
+func (c *Client) searchAlbum(ctx context.Context, provider, source, query string) ([]SearchTrack, error) {
 	if provider == config.DownloadProviderNeteaseEnhanced {
-		tracks, err = c.searchEnhancedAlbum(ctx, query)
-	} else {
-		tracks, err = c.searchGD(ctx, source+"_album", query, 1, 30)
-		for i := range tracks {
-			tracks[i].Source = strings.TrimSuffix(tracks[i].Source, "_album")
-		}
+		return c.searchEnhancedAlbum(ctx, query)
 	}
-	if err != nil {
-		return nil, false, err
+	tracks, err := c.searchGD(ctx, source+"_album", query, 1, 30)
+	for i := range tracks {
+		tracks[i].Source = strings.TrimSuffix(tracks[i].Source, "_album")
 	}
-	start := min((page-1)*limit, len(tracks))
-	end := min(start+limit, len(tracks))
-	return tracks[start:end], end < len(tracks), nil
+	return tracks, err
 }
 
 type albumSearchHit struct {
